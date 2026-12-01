@@ -115,6 +115,7 @@ object AudioMixEngine {
                 val block = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
                 val vocalProcessor = Array(2) { VocalProcessor(rate, smoothVocal, vocalClarity, naturalStudio) }
                 val musicProcessor = Array(2) { MusicProcessor(rate) }
+                val vocalBass = Array(2) { VocalBassEq(rate) }
                 val balance = if (naturalStudio || cleanExternal) 1.0 else estimateBalance(music, vocal, backing, voice, offset)
                 val balancedMusicGain = (backingGain * balance).coerceIn(0.0, 0.90)
                 val vocalBoost = if (naturalStudio || cleanExternal) 1.0 else estimateVocalBoost(vocal, voice)
@@ -153,7 +154,7 @@ object AudioMixEngine {
                         // limiter altered the vocal and backing on every loud beat,
                         // making the mix sound boxy and pumping.
                         val musicBus = (if (cleanExternal) musicSample / 32768.0 else musicProcessor[channel].process(musicSample / 32768.0)) * balancedMusicGain
-                        val vocalBus = voiceSample * effectiveVoiceGain
+                        val vocalBus = vocalBass[channel].process(voiceSample) * effectiveVoiceGain
                         val magnitude = kotlin.math.abs(voiceSample)
                         val envelopeRate = if (magnitude > vocalEnvelope[channel]) duckAttack else duckRelease
                         vocalEnvelope[channel] += (magnitude - vocalEnvelope[channel]) * envelopeRate
@@ -308,6 +309,27 @@ object AudioMixEngine {
             val threshold = if (smooth) 0.12 else 0.20
             val gain = if (envelope > threshold) kotlin.math.sqrt(threshold / envelope) else 1.0
             return shaped * gain * (if (smooth) 1.07 else 1.0)
+        }
+    }
+
+    /** Broad, gentle cut near 165 Hz for exported vocals. */
+    private class VocalBassEq(sampleRate: Int) {
+        private val frequency = 2.0 * Math.PI * 165.0 / sampleRate
+        private val gain = Math.pow(10.0, -1.5 / 40.0)
+        private val alpha = kotlin.math.sin(frequency) / (2.0 * 0.85)
+        private val a0 = 1.0 + alpha / gain
+        private val b0 = (1.0 + alpha * gain) / a0
+        private val b1 = -2.0 * kotlin.math.cos(frequency) / a0
+        private val b2 = (1.0 - alpha * gain) / a0
+        private val a2 = (1.0 - alpha / gain) / a0
+        private var z1 = 0.0
+        private var z2 = 0.0
+
+        fun process(input: Double): Double {
+            val output = b0 * input + z1
+            z1 = b1 * (input - output) + z2
+            z2 = b2 * input - a2 * output
+            return output
         }
     }
 
