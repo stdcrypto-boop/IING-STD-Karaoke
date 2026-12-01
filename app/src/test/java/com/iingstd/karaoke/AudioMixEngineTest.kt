@@ -77,8 +77,35 @@ class AudioMixEngineTest {
         val bassLevel = energy(silence, bass, "bass-only.wav")
         val presenceLevel = energy(silence, presence, "presence-only.wav")
         assertEquals(0.24 * 0.8 * 0.78 / kotlin.math.sqrt(2.0), musicLevel, 0.0001)
-        assertEquals(-1.5, 20.0 * kotlin.math.log10(bassLevel / musicLevel), 0.02)
+        assertEquals(-2.0, 20.0 * kotlin.math.log10(bassLevel / musicLevel), 0.02)
         assertTrue(presenceLevel / musicLevel > 0.99)
+    }
+
+    @Test fun dryUsbCaptureHasNoStudioEchoEvenWithReverbEnabled() {
+        val direct = ShortArray(9600).apply { this[0] = 16000 }
+        val dry = direct.copyOf()
+        val wet = direct.copyOf()
+        StudioLiveDsp().process(direct, direct.size)
+        StudioLiveDsp().apply { reverbMix = 0.35f }.process(dry, dry.size, allowReverb = false)
+        StudioLiveDsp().apply { reverbMix = 0.35f }.process(wet, wet.size)
+        assertArrayEquals(direct, dry)
+        assertTrue(kotlin.math.abs(wet[4080].toInt()) > 1000)
+    }
+
+    @Test fun bassEqLeavesNoDelayedVocalCopy() {
+        val frames = 9600
+        val source = folder.newFile("impulse.pcm")
+        val bytes = ByteBuffer.allocate(frames * 2).order(ByteOrder.LITTLE_ENDIAN)
+        bytes.putShort(0, 16000)
+        source.writeBytes(bytes.array())
+        val voice = AudioMixEngine.Pcm(source, 48000, 1, frames.toLong())
+        val music = tone("silent-impulse.pcm", 48000, 165.0, 0.0)
+        val output = folder.newFile("impulse.wav")
+        AudioMixEngine.mixPcmToWav(music, voice, 0, output,
+            0.8f, 0.8f, false, 0f, false, 0, true, false, 1.0)
+        val wav = ByteBuffer.wrap(output.readBytes()).order(ByteOrder.LITTLE_ENDIAN)
+        assertTrue((1 until 1000).any { wav.getShort(44 + it * 4).toInt() != 0 })
+        assertTrue((1200 until frames).all { kotlin.math.abs(wav.getShort(44 + it * 4).toInt()) <= 1 })
     }
 
     @Test fun studioEqProcessesTheRecordedPcmWithBoundedPeaks() {

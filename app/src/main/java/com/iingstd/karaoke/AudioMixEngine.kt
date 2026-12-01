@@ -315,8 +315,8 @@ object AudioMixEngine {
     /** Broad, gentle cut near 165 Hz for exported vocals. */
     private class VocalBassEq(sampleRate: Int) {
         private val frequency = 2.0 * Math.PI * 165.0 / sampleRate
-        private val gain = Math.pow(10.0, -1.5 / 40.0)
-        private val alpha = kotlin.math.sin(frequency) / (2.0 * 0.85)
+        private val gain = Math.pow(10.0, -2.0 / 40.0)
+        private val alpha = kotlin.math.sin(frequency) / (2.0 * 0.80)
         private val a0 = 1.0 + alpha / gain
         private val b0 = (1.0 + alpha * gain) / a0
         private val b1 = -2.0 * kotlin.math.cos(frequency) / a0

@@ -41,11 +41,11 @@ class StudioLiveDsp(private val sampleRate: Int = 48000) {
      * Process input in place. Setters may be called from Compose/UI thread.
      * Keep all parameters within safe bounds; a soft limiter avoids hard clipping.
      */
-    fun process(samples: ShortArray, length: Int) {
+    fun process(samples: ShortArray, length: Int, allowReverb: Boolean = true) {
         val lowGain = 10.0.pow((bassDb.coerceIn(-12f, 12f) / 20.0).toDouble()).toFloat()
         val middleGain = 10.0.pow((midDb.coerceIn(-12f, 12f) / 20.0).toDouble()).toFloat()
         val highGain = 10.0.pow((trebleDb.coerceIn(-12f, 12f) / 20.0).toDouble()).toFloat()
-        val wet = reverbMix.coerceIn(0f, 0.35f)
+        val wet = if (allowReverb) reverbMix.coerceIn(0f, 0.35f) else 0f
         val compression = compressorAmount.coerceIn(0f, 1f)
         val gain = outputGain.coerceIn(0f, 2f)
         for (i in 0 until length.coerceAtMost(samples.size)) {
@@ -62,10 +62,12 @@ class StudioLiveDsp(private val sampleRate: Int = 48000) {
                 val reduction = 1f / (1f + (envelope - 0.18f) * compression * 2.5f)
                 value *= reduction
             }
-            val delayed = delay[delayIndex]
-            delay[delayIndex] = (value + delayed * 0.18f).coerceIn(-1f, 1f)
-            delayIndex = (delayIndex + 1) % delay.size
-            value = value * (1f - wet) + delayed * wet
+            if (allowReverb) {
+                val delayed = delay[delayIndex]
+                delay[delayIndex] = (value + delayed * 0.18f).coerceIn(-1f, 1f)
+                delayIndex = (delayIndex + 1) % delay.size
+                value = value * (1f - wet) + delayed * wet
+            }
             // Smooth saturation rather than integer wraparound.
             value /= 1f + abs(value) * 0.12f
             samples[i] = (value.coerceIn(-0.999f, 0.999f) * 32767f).toInt().toShort()

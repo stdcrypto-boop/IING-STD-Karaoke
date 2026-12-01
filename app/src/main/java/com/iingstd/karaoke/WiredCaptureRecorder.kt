@@ -59,7 +59,8 @@ class WiredCaptureRecorder(private val context: Context) {
         // competing microphone capture before it has been finalized.
         check(thread == null && file == null) { "Sesi rekaman sebelumnya belum diselesaikan" }
         val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val useMonitor = monitoring && !WiredVocalMonitor.usbAudioPresent(manager)
+        val usbAudio = WiredVocalMonitor.usbAudioPresent(manager)
+        val useMonitor = monitoring && !usbAudio
         val device = if (useMonitor) wiredOutput() ?: error("Headphone kabel tidak terdeteksi") else null
         val rate = 48000
         val inputMin = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -175,7 +176,8 @@ class WiredCaptureRecorder(private val context: Context) {
                                 // Studio mode: process once, then write and monitor identical PCM.
                                 var max = 0
                                 for (i in 0 until n) max = maxOf(max, abs(samples[i].toInt()))
-                                studioDsp?.process(samples, n)
+                                // LIVE OTG captures dry vocals while retaining the existing EQ and compressor.
+                                studioDsp?.process(samples, n, allowReverb = !usbAudio)
                                 for (i in 0 until n) {
                                     val value = samples[i].toInt()
                                     pcm[i * 2] = (value and 255).toByte()
