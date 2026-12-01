@@ -2,6 +2,19 @@ package com.iingstd.karaoke
 
 /** Pure frame calculations used by the offline audio mixer. */
 internal object AudioTiming {
+    fun startDelayMs(captureNanos: Long, playbackNanos: Long): Long =
+        ((playbackNanos - captureNanos) / 1_000_000L).coerceIn(-2000L, 2000L)
+
+    fun captureTimeScale(frames: Long, elapsedNanos: Long, rate: Int): Double? {
+        if (frames < rate * 20L || elapsedNanos <= 0L) return null
+        val scale = elapsedNanos / 1_000_000_000.0 * rate / frames
+        return scale.takeIf { it in 0.997..1.003 }
+    }
+
+    fun backingPosition(offset: Long, frame: Long, ratio: Double, delayFrames: Double,
+                        captureTimeScale: Double): Double =
+        offset + (frame * captureTimeScale - delayFrames) * ratio
+
     fun backingOffsetFrames(startMs: Long, sampleRate: Int, totalFrames: Long): Long {
         require(sampleRate > 0 && totalFrames > 0) { "Sample rate atau durasi musik tidak valid" }
         val ms = startMs.coerceAtLeast(0L)

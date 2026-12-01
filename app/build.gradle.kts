@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = "com.iingstd.karaoke"
     compileSdk = 35
+    buildToolsVersion = "35.0.0"
     defaultConfig {
         applicationId = "com.iingstd.karaoke"
         minSdk = 26
@@ -13,7 +14,7 @@ android {
         // GitHub Actions builds must advance their versionCode for in-place updates.
         // Signing certificate must ALSO stay identical across builds.
         versionCode = 1000 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "1.0.0-rc2"
+        versionName = "1.0.0-otg-test"
     }
     // Use one persistent signing identity supplied by GitHub Actions secrets.
     // Without these values the debug build uses Android's ephemeral debug key

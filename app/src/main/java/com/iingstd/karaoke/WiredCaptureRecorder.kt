@@ -6,8 +6,9 @@ import android.net.Uri
 import android.os.Environment
 import java.io.File
 import java.io.RandomAccessFile
+import java.io.BufferedOutputStream
+import java.io.FileOutputStream
 import android.os.Process
-import kotlin.math.sqrt
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
@@ -27,10 +28,16 @@ class WiredCaptureRecorder(private val context: Context) {
     private var playback: AudioTrack? = null
     private var file: File? = null
     private var failure: Throwable? = null
-    @Volatile private var monitorSmoothGain = 1f
+    @Volatile var captureStartNanos = 0L
+        private set
+    @Volatile var captureTimeScale = 1.0
+        private set
+    @Volatile var routeNotice = ""
+        private set
+    @Volatile var failureMessage: String? = null
+        private set
 
-    fun setMonitorVolume(gain: Float) { monitorGain = gain.coerceIn(0f, 2f)
-            monitorSmoothGain = 1f }
+    fun setMonitorVolume(gain: Float) { monitorGain = gain.coerceIn(0f, 2f) }
     fun peakLevel() = peak
     fun isActive() = running.get()
     fun isPaused() = paused.get()
@@ -51,10 +58,12 @@ class WiredCaptureRecorder(private val context: Context) {
         // still await stop() cleanup. Never overwrite that session or open a
         // competing microphone capture before it has been finalized.
         check(thread == null && file == null) { "Sesi rekaman sebelumnya belum diselesaikan" }
-        val device = if (monitoring) wiredOutput() ?: error("Headphone kabel tidak terdeteksi") else null
+        val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val useMonitor = monitoring && !WiredVocalMonitor.usbAudioPresent(manager)
+        val device = if (useMonitor) wiredOutput() ?: error("Headphone kabel tidak terdeteksi") else null
         val rate = 48000
         val inputMin = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val outputMin = if (monitoring) AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) else 1
+        val outputMin = if (useMonitor) AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT) else 1
         check(inputMin > 0 && outputMin > 0) { "Format audio tidak didukung" }
         val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "IING STD Karaoke")
         check(dir.exists() || dir.mkdirs()) { "Tidak dapat membuat folder rekaman" }
@@ -62,19 +71,21 @@ class WiredCaptureRecorder(private val context: Context) {
         var input: AudioRecord? = null
         var output: AudioTrack? = null
         try {
-            input = AudioRecord(MediaRecorder.AudioSource.MIC, rate, AudioFormat.CHANNEL_IN_MONO,
+            val rawSupported = manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+            val source = if (rawSupported) MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.MIC
+            input = AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(inputMin * 2, 8192))
             check(input.state == AudioRecord.STATE_INITIALIZED) { "Mikrofon tidak tersedia" }
-            val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val inputs = manager.getDevices(AudioManager.GET_DEVICES_INPUTS)
             val preferred = when (microphoneSource) {
                 "usb" -> inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
                 "headset" -> inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
                 "phone" -> inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+                "system" -> null
                 else -> inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_USB_DEVICE || it.type == AudioDeviceInfo.TYPE_USB_HEADSET }
                     ?: inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET }
             }
-            if (microphoneSource != "auto" && preferred == null) error("Sumber mikrofon tidak terdeteksi")
+            if (microphoneSource !in listOf("auto", "system") && preferred == null) error("Sumber mikrofon tidak terdeteksi")
             // Do not silently fall back to the phone mic when USB was preferred.
             if (preferred != null && !input.setPreferredDevice(preferred)) {
                 error("Gagal memilih mikrofon ${preferred.productName}; rekaman dibatalkan agar tidak memakai input yang salah")
@@ -94,6 +105,10 @@ class WiredCaptureRecorder(private val context: Context) {
             playback = output
             monitorGain = gain.coerceIn(0f, 2f)
             failure = null
+            failureMessage = null
+            captureStartNanos = 0L
+            captureTimeScale = 1.0
+            routeNotice = ""
             paused.set(false)
             running.set(true)
             val capture = requireNotNull(input)
@@ -102,12 +117,19 @@ class WiredCaptureRecorder(private val context: Context) {
                 var bytes = 0L
                 try {
                     Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-                    RandomAccessFile(destination, "rw").use { wav ->
-                        wav.seek(44)
+                    BufferedOutputStream(FileOutputStream(destination, true), 32 * 1024).use { wav ->
                         capture.startRecording()
+                        captureStartNanos = System.nanoTime()
                         check(capture.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
                             "Mikrofon tidak mulai merekam"
                         }
+                        // Some USB drivers only report routing after delivering the first PCM.
+                        // The first buffer is retained and processed after route validation.
+                        val samples = ShortArray(480)
+                        var n = capture.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+                        check(n > 0) { "Mikrofon tidak mengirim audio (kode $n)" }
+                        routeNotice = "Input aktif: ${capture.routedDevice?.productName ?: "Android"}. " +
+                            if (rawSupported) "Jalur RAW diminta." else "Jalur MIC standar."
                         // setPreferredDevice() only expresses a preference. Verify the
                         // actual Android route after capture starts, before writing WAV.
                         if (preferred != null) {
@@ -127,76 +149,91 @@ class WiredCaptureRecorder(private val context: Context) {
                         }
                         // Block I/O avoids thousands of tiny file writes per second,
                         // which previously starved the audio callback and caused crackling.
-                        val samples = ShortArray(240)
-                        val listen = ShortArray(240)
+                        val listen = monitor?.let { ShortArray(samples.size) }
                         val pcm = ByteArray(samples.size * 2)
+                        val stamp = AudioTimestamp()
+                        var firstFrame = -1L
+                        var firstTime = 0L
                         var routeCheck = 0
                         while (running.get()) {
-                            val n = capture.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+                            if (!paused.get()) {
+                                if ((routeCheck == 0 || firstFrame < 0L) &&
+                                    capture.getTimestamp(stamp, AudioTimestamp.TIMEBASE_MONOTONIC) == AudioRecord.SUCCESS) {
+                                    if (firstFrame < 0L && stamp.framePosition >= 0L) {
+                                        val estimate = stamp.nanoTime - stamp.framePosition * 1_000_000_000L / rate
+                                        if (kotlin.math.abs(estimate - captureStartNanos) < 1_000_000_000L) {
+                                            captureStartNanos = estimate
+                                            firstFrame = stamp.framePosition
+                                            firstTime = stamp.nanoTime
+                                        }
+                                    } else if (firstFrame >= 0L) {
+                                        captureTimeScale = AudioTiming.captureTimeScale(
+                                            stamp.framePosition - firstFrame, stamp.nanoTime - firstTime, rate
+                                        ) ?: captureTimeScale
+                                    }
+                                }
+                                // Studio mode: process once, then write and monitor identical PCM.
+                                var max = 0
+                                for (i in 0 until n) max = maxOf(max, abs(samples[i].toInt()))
+                                studioDsp?.process(samples, n)
+                                for (i in 0 until n) {
+                                    val value = samples[i].toInt()
+                                    pcm[i * 2] = (value and 255).toByte()
+                                    pcm[i * 2 + 1] = ((value shr 8) and 255).toByte()
+                                }
+                                wav.write(pcm, 0, n * 2)
+                                bytes += n * 2L
+                                peak = max / 32768f
+                                // Check physical output route periodically, not on every buffer.
+                                if (++routeCheck >= 20) {
+                                    routeCheck = 0
+                                    if (monitor != null && WiredVocalMonitor.usbAudioPresent(manager)) {
+                                        failure = IllegalStateException("USB terpasang saat suara balik aktif")
+                                        break
+                                    }
+                                    if (preferred != null && capture.routedDevice?.id != preferred.id) {
+                                        failure = IllegalStateException("Input mikrofon LIVE OTG berpindah saat rekaman")
+                                        break
+                                    }
+                                    if (monitor != null && monitor.routedDevice?.id != device?.id) {
+                                        failure = IllegalStateException("Output monitor LIVE berpindah dari earphone/USB")
+                                        break
+                                    }
+                                }
+                                if (monitor != null && listen != null) {
+                                    val effectiveGain = monitorGain
+                                    for (i in 0 until n) {
+                                        val value = samples[i].toInt() * effectiveGain
+                                        listen[i] = (value / (1f + abs(value) / 30000f)).toInt()
+                                            .coerceIn(-32768, 32767).toShort()
+                                    }
+                                    var offset = 0
+                                    while (offset < n && running.get()) {
+                                        val written = monitor.write(listen, offset, n - offset, AudioTrack.WRITE_BLOCKING)
+                                        if (written <= 0) {
+                                            if (running.get()) failure = IllegalStateException("Output monitoring LIVE gagal (kode $written)")
+                                            break
+                                        }
+                                        offset += written
+                                    }
+                                    if (offset < n) {
+                                        if (running.get() && failure == null) failure = IllegalStateException("Output monitoring LIVE terputus sebelum seluruh audio dikirim")
+                                        break
+                                    }
+                                }
+                            }
+                            if (!running.get()) break
+                            n = capture.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
                             if (n <= 0) {
                                 if (running.get()) failure = IllegalStateException("Pembacaan mikrofon LIVE gagal (kode $n)")
                                 break
                             }
-                            if (paused.get()) continue
-                            // Studio mode: process once, then write and monitor identical PCM.
-                            studioDsp?.process(samples, n)
-                            var max = 0
-                            var sumSquares = 0.0
-                            for (i in 0 until n) {
-                                val value = samples[i].toInt()
-                                max = maxOf(max, abs(value))
-                                sumSquares += value.toDouble() * value
-                                pcm[i * 2] = (value and 255).toByte()
-                                pcm[i * 2 + 1] = ((value shr 8) and 255).toByte()
-                            }
-                            // Use fixed monitoring gain: the previous per-buffer auto gain
-                            // made quiet/loud syllables pump and sound like a wavering echo.
-                            // Recorded PCM remains unmodified.
-                            val effectiveGain = monitorGain
-                            for (i in 0 until n) {
-                                val value = samples[i].toInt() * effectiveGain
-                                listen[i] = (value / (1f + abs(value) / 30000f)).toInt()
-                                    .coerceIn(-32768, 32767).toShort()
-                            }
-                            wav.write(pcm, 0, n * 2)
-                            bytes += n * 2L
-                            peak = max / 32768f
-                            // Check physical output route periodically, not on every buffer.
-                            if (++routeCheck >= 20) {
-                                routeCheck = 0
-                                if (monitor != null && wiredOutput() == null) {
-                                    failure = IllegalStateException("Output earphone/USB terputus")
-                                    break
-                                }
-                                if (preferred != null && capture.routedDevice?.id != preferred.id) {
-                                    failure = IllegalStateException("Input mikrofon LIVE OTG berpindah saat rekaman")
-                                    break
-                                }
-                                if (monitor != null && monitor.routedDevice?.id != device?.id) {
-                                    failure = IllegalStateException("Output monitor LIVE berpindah dari earphone/USB")
-                                    break
-                                }
-                            }
-                            if (monitor != null) {
-                            var offset = 0
-                            while (offset < n && running.get()) {
-                                val written = monitor.write(listen, offset, n - offset, AudioTrack.WRITE_BLOCKING)
-                                if (written <= 0) {
-                                    if (running.get()) failure = IllegalStateException("Output monitoring LIVE gagal (kode $written)")
-                                    break
-                                }
-                                offset += written
-                            }
-                            if (offset < n) {
-                                if (running.get() && failure == null) failure = IllegalStateException("Output monitoring LIVE terputus sebelum seluruh audio dikirim")
-                                break
-                            }
-                            }
                         }
-                        writeHeader(wav, bytes, rate)
                     }
-                } catch (t: Throwable) { failure = t }
+                    if (bytes > 0) RandomAccessFile(destination, "rw").use { writeHeader(it, bytes, rate) }
+                } catch (t: Exception) { failure = t }
                 finally {
+                    failureMessage = failure?.message
                     running.set(false)
                     runCatching { capture.stop() }
                     runCatching { monitor?.pause() }
@@ -222,6 +259,7 @@ class WiredCaptureRecorder(private val context: Context) {
     fun stop(): Uri? {
         running.set(false)
         runCatching { record?.stop() }
+        runCatching { playback?.pause() }
         thread?.join(5000)
         check(thread?.isAlive != true) { "Perekam belum berhenti" }
         thread = null; record = null; playback = null

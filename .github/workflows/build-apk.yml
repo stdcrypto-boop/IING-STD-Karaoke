@@ -1,7 +1,7 @@
 name: Build Android APK
 on:
   push:
-    branches: [main]
+    branches: [main, otg-mix-candidate]
   workflow_dispatch:
 jobs:
   build:
@@ -73,7 +73,7 @@ jobs:
             app/build/outputs/apk/debug/SHA256SUMS.txt
 
       - name: Stage draft APK only with persistent signing
-        if: ${{ success() }}
+        if: ${{ success() && github.ref == 'refs/heads/main' }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

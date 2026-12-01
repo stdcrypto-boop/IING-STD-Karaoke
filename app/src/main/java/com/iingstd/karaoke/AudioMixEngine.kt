@@ -19,7 +19,7 @@ import java.nio.ByteOrder
  * Output is stereo PCM WAV. Call on a background thread, never the UI thread.
  */
 object AudioMixEngine {
-    data class Pcm(val file: File, val sampleRate: Int, val channels: Int, val frames: Long)
+    data class Pcm(val file: File, val sampleRate: Int, val channels: Int, val frames: Long, val dataOffset: Long = 0)
     private const val MAX_PCM_BYTES_PER_TRACK = 512L * 1024 * 1024
 
     fun mixToWav(
@@ -35,15 +35,14 @@ object AudioMixEngine {
         naturalStudio: Boolean = false,
         musicDelayMs: Long = 0L,
         cleanExternal: Boolean = false,
-        vocalPriority: Boolean = true
+        vocalPriority: Boolean = true,
+        captureTimeScale: Double = 1.0
     ): File {
         require(backingGain in 0f..1f && voiceGain in 0f..6f && vocalClarity in 0f..1f)
         val backingTemp = File.createTempFile("backing-", ".pcm", context.cacheDir)
         var voiceTemp: File? = null
         var remoteBackingTemp: File? = null
         try {
-            val vocalTemp = File.createTempFile("voice-", ".pcm", context.cacheDir)
-            voiceTemp = vocalTemp
             val resolvedBacking = if (backingUri.scheme == "https") {
                 val remote = File.createTempFile("stream-backing-", ".audio", context.cacheDir)
                 remoteBackingTemp = remote
@@ -51,100 +50,15 @@ object AudioMixEngine {
                 Uri.fromFile(remote)
             } else backingUri
             val backing = decode(context, resolvedBacking, backingTemp)
-            val voice = decode(context, voiceUri, vocalTemp)
-            val rate = voice.sampleRate
-            require(rate > 0 && backing.sampleRate > 0) { "Sample rate audio tidak valid" }
-            require(voice.frames > 0 && voice.frames <= (Int.MAX_VALUE.toLong() - 44L) / 4L) {
-                "Rekaman terlalu panjang untuk WAV"
+            val captured = if (voiceUri.scheme == "file") capturePcm(voiceUri.path?.let(::File)) else null
+            val voice = captured ?: run {
+                val vocalTemp = File.createTempFile("voice-", ".pcm", context.cacheDir)
+                voiceTemp = vocalTemp
+                decode(context, voiceUri, vocalTemp)
             }
-            val offset = AudioTiming.backingOffsetFrames(
-                backingStartMs, backing.sampleRate, backing.frames
-            )
-            val needed = AudioTiming.requiredBackingFrames(
-                voice.frames, rate, backing.sampleRate
-            )
-            // A take may end early or run slightly past the backing track.
-            // In the latter case, keep the vocal and pad the music with silence.
-            // Do not reject a valid short/full take because of decoder duration rounding.
-            require(needed > 0) { "Durasi rekaman tidak valid" }
-            destination.parentFile?.mkdirs()
-            RandomAccessFile(backing.file, "r").use { musicFile ->
-                RandomAccessFile(voice.file, "r").use { vocalFile ->
-                    val music = PcmFrameReader(musicFile, backing.channels)
-                    val vocal = PcmFrameReader(vocalFile, voice.channels)
-                    FileOutputStream(destination).use { output ->
-                        val bytes = (voice.frames * 4).toInt()
-                        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
-                        header.put("RIFF".toByteArray(Charsets.US_ASCII))
-                        header.putInt(36 + bytes)
-                        header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
-                        header.putInt(16)
-                        header.putShort(1)
-                        header.putShort(2)
-                        header.putInt(rate)
-                        header.putInt(rate * 4)
-                        header.putShort(4)
-                        header.putShort(16)
-                        header.put("data".toByteArray(Charsets.US_ASCII))
-                        header.putInt(bytes)
-                        output.write(header.array())
-                        val block = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
-                        val vocalProcessor = Array(2) { VocalProcessor(rate, smoothVocal, vocalClarity, naturalStudio) }
-                        val musicProcessor = Array(2) { MusicProcessor(rate) }
-                        val balance = if (naturalStudio || cleanExternal) 1.0 else estimateBalance(music, vocal, backing, voice, offset)
-                        val balancedMusicGain = (backingGain * balance).coerceIn(0.0, 0.90)
-                        val vocalBoost = if (naturalStudio || cleanExternal) 1.0 else estimateVocalBoost(vocal, voice)
-                        val effectiveVoiceGain = voiceGain * vocalBoost
-                        val fadeFrames = (rate / 100).coerceAtLeast(1)
-                        // Maintain independent envelopes for left/right channels. Sharing
-                        // one envelope across both channels updates it twice per stereo
-                        // frame and lets one channel spuriously duck the other.
-                        // Derive attack/release from the output sample rate so timing
-                        // stays consistent for 44.1 kHz and 48 kHz recordings.
-                        val vocalEnvelope = DoubleArray(2)
-                        val duckAttack = 1.0 - kotlin.math.exp(-1.0 / (rate * 0.015))
-                        val duckRelease = 1.0 - kotlin.math.exp(-1.0 / (rate * 0.350))
-                        for (frame in 0 until voice.frames) {
-                            val pos = offset.toDouble() + (frame.toDouble() - musicDelayMs.coerceIn(-2000L, 2000L) * rate / 1000.0) * backing.sampleRate / rate
-                            val withinMusic = pos >= 0.0 && pos < backing.frames.toDouble()
-                            val first = pos.toLong().coerceIn(0L, backing.frames - 1)
-                            val second = (first + 1).coerceAtMost(backing.frames - 1)
-                            val fraction = (pos - first).coerceIn(0.0, 1.0)
-                            val fade = minOf(
-                                (frame.toFloat() / fadeFrames).coerceIn(0f, 1f),
-                                ((voice.frames - 1 - frame).toFloat() / fadeFrames).coerceIn(0f, 1f)
-                            )
-                            for (channel in 0..1) {
-                                val musicSample = if (withinMusic) {
-                                    val a = music.sample(first, channel)
-                                    val b = music.sample(second, channel)
-                                    a + (b - a) * fraction
-                                } else 0.0
-                                val voiceSample = if (cleanExternal) vocal.sample(frame, channel).toDouble() / 32768.0
-                                else vocalProcessor[channel].process(vocal.sample(frame, channel).toDouble() / 32768.0)
-                                // Reserve headroom BEFORE combining tracks. The old nonlinear
-                                // limiter altered the vocal and backing on every loud beat,
-                                // making the mix sound boxy and pumping.
-                                val musicBus = (if (cleanExternal) musicSample / 32768.0 else musicProcessor[channel].process(musicSample / 32768.0)) * balancedMusicGain
-                                val vocalBus = voiceSample * effectiveVoiceGain
-                                val magnitude = kotlin.math.abs(voiceSample)
-                                val envelopeRate = if (magnitude > vocalEnvelope[channel]) duckAttack else duckRelease
-                                vocalEnvelope[channel] += (magnitude - vocalEnvelope[channel]) * envelopeRate
-                                val duck = if (vocalPriority) (vocalEnvelope[channel] / 0.12).coerceIn(0.0, 1.0) * 0.38 else 0.0
-                                val combined = (musicBus * (1.0 - duck) + vocalBus) * (if (naturalStudio || cleanExternal) 0.78 else 0.90)
-                                val mixed = ((if (naturalStudio || cleanExternal) combined.coerceIn(-0.98, 0.98) else softLimit(combined)) * fade * 32767.0)
-                                    .toInt().coerceIn(-32768, 32767)
-                                if (block.remaining() < 2) {
-                                    output.write(block.array(), 0, block.position())
-                                    block.clear()
-                                }
-                                block.putShort(mixed.toShort())
-                            }
-                        }
-                        if (block.position() > 0) output.write(block.array(), 0, block.position())
-                    }
-                }
-            }
+            mixPcmToWav(backing, voice, backingStartMs, destination, backingGain, voiceGain,
+                smoothVocal, vocalClarity, naturalStudio, musicDelayMs, cleanExternal, vocalPriority,
+                captureTimeScale)
             return destination
         } catch (e: Exception) {
             destination.delete()
@@ -154,6 +68,110 @@ object AudioMixEngine {
             voiceTemp?.delete()
             remoteBackingTemp?.delete()
         }
+    }
+
+    internal fun mixPcmToWav(
+        backing: Pcm, voice: Pcm, backingStartMs: Long, destination: File,
+        backingGain: Float, voiceGain: Float, smoothVocal: Boolean, vocalClarity: Float,
+        naturalStudio: Boolean, musicDelayMs: Long, cleanExternal: Boolean, vocalPriority: Boolean,
+        captureTimeScale: Double
+    ) {
+    val rate = voice.sampleRate
+    require(rate > 0 && backing.sampleRate > 0) { "Sample rate audio tidak valid" }
+    require(voice.frames > 0 && voice.frames <= (Int.MAX_VALUE.toLong() - 44L) / 4L) {
+        "Rekaman terlalu panjang untuk WAV"
+    }
+    val offset = AudioTiming.backingOffsetFrames(
+        backingStartMs, backing.sampleRate, backing.frames
+    )
+    val needed = AudioTiming.requiredBackingFrames(
+        voice.frames, rate, backing.sampleRate
+    )
+    // A take may end early or run slightly past the backing track.
+    // In the latter case, keep the vocal and pad the music with silence.
+    // Do not reject a valid short/full take because of decoder duration rounding.
+    require(needed > 0) { "Durasi rekaman tidak valid" }
+    destination.parentFile?.mkdirs()
+    RandomAccessFile(backing.file, "r").use { musicFile ->
+        RandomAccessFile(voice.file, "r").use { vocalFile ->
+            val music = PcmFrameReader(musicFile, backing.channels)
+            val vocal = PcmFrameReader(vocalFile, voice.channels, voice.dataOffset)
+            FileOutputStream(destination).use { output ->
+                val bytes = (voice.frames * 4).toInt()
+                val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN)
+                header.put("RIFF".toByteArray(Charsets.US_ASCII))
+                header.putInt(36 + bytes)
+                header.put("WAVEfmt ".toByteArray(Charsets.US_ASCII))
+                header.putInt(16)
+                header.putShort(1)
+                header.putShort(2)
+                header.putInt(rate)
+                header.putInt(rate * 4)
+                header.putShort(4)
+                header.putShort(16)
+                header.put("data".toByteArray(Charsets.US_ASCII))
+                header.putInt(bytes)
+                output.write(header.array())
+                val block = ByteBuffer.allocate(8192).order(ByteOrder.LITTLE_ENDIAN)
+                val vocalProcessor = Array(2) { VocalProcessor(rate, smoothVocal, vocalClarity, naturalStudio) }
+                val musicProcessor = Array(2) { MusicProcessor(rate) }
+                val balance = if (naturalStudio || cleanExternal) 1.0 else estimateBalance(music, vocal, backing, voice, offset)
+                val balancedMusicGain = (backingGain * balance).coerceIn(0.0, 0.90)
+                val vocalBoost = if (naturalStudio || cleanExternal) 1.0 else estimateVocalBoost(vocal, voice)
+                val effectiveVoiceGain = voiceGain * vocalBoost
+                val fadeFrames = (rate / 100).coerceAtLeast(1)
+                // Maintain independent envelopes for left/right channels. Sharing
+                // one envelope across both channels updates it twice per stereo
+                // frame and lets one channel spuriously duck the other.
+                // Derive attack/release from the output sample rate so timing
+                // stays consistent for 44.1 kHz and 48 kHz recordings.
+                val vocalEnvelope = DoubleArray(2)
+                val duckAttack = 1.0 - kotlin.math.exp(-1.0 / (rate * 0.015))
+                val duckRelease = 1.0 - kotlin.math.exp(-1.0 / (rate * 0.350))
+                val rateRatio = backing.sampleRate.toDouble() / rate
+                val delayFrames = musicDelayMs.coerceIn(-2500L, 2500L) * rate / 1000.0
+                val timeScale = captureTimeScale.takeIf { it in 0.997..1.003 } ?: 1.0
+                for (frame in 0 until voice.frames) {
+                    val pos = AudioTiming.backingPosition(offset, frame, rateRatio, delayFrames, timeScale)
+                    val withinMusic = pos >= 0.0 && pos < backing.frames.toDouble()
+                    val first = pos.toLong().coerceIn(0L, backing.frames - 1)
+                    val second = (first + 1).coerceAtMost(backing.frames - 1)
+                    val fraction = (pos - first).coerceIn(0.0, 1.0)
+                    val fade = minOf(
+                        (frame.toFloat() / fadeFrames).coerceIn(0f, 1f),
+                        ((voice.frames - 1 - frame).toFloat() / fadeFrames).coerceIn(0f, 1f)
+                    )
+                    for (channel in 0..1) {
+                        val musicSample = if (withinMusic) {
+                            val a = music.sample(first, channel)
+                            val b = music.sample(second, channel)
+                            a + (b - a) * fraction
+                        } else 0.0
+                        val voiceSample = if (cleanExternal) vocal.sample(frame, channel).toDouble() / 32768.0
+                        else vocalProcessor[channel].process(vocal.sample(frame, channel).toDouble() / 32768.0)
+                        // Reserve headroom BEFORE combining tracks. The old nonlinear
+                        // limiter altered the vocal and backing on every loud beat,
+                        // making the mix sound boxy and pumping.
+                        val musicBus = (if (cleanExternal) musicSample / 32768.0 else musicProcessor[channel].process(musicSample / 32768.0)) * balancedMusicGain
+                        val vocalBus = voiceSample * effectiveVoiceGain
+                        val magnitude = kotlin.math.abs(voiceSample)
+                        val envelopeRate = if (magnitude > vocalEnvelope[channel]) duckAttack else duckRelease
+                        vocalEnvelope[channel] += (magnitude - vocalEnvelope[channel]) * envelopeRate
+                        val duck = if (vocalPriority) (vocalEnvelope[channel] / 0.12).coerceIn(0.0, 1.0) * 0.38 else 0.0
+                        val combined = (musicBus * (1.0 - duck) + vocalBus) * (if (naturalStudio || cleanExternal) 0.78 else 0.90)
+                        val mixed = (softLimit(combined) * fade * 32767.0)
+                            .toInt().coerceIn(-32768, 32767)
+                        if (block.remaining() < 2) {
+                            output.write(block.array(), 0, block.position())
+                            block.clear()
+                        }
+                        block.putShort(mixed.toShort())
+                    }
+                }
+                if (block.position() > 0) output.write(block.array(), 0, block.position())
+            }
+        }
+    }
     }
 
     /** Temporarily cache user-provided HTTPS audio for aligned post-record mixing. */
@@ -321,9 +339,29 @@ object AudioMixEngine {
      * Cache a small aligned PCM window instead of seeking for each sample.
      * A frame always contains both channels, so stereo reads remain consistent.
      */
+    private fun capturePcm(file: File?): Pcm? {
+        if (file == null || !file.name.startsWith("IING-WIRED-") || !file.name.endsWith(".wav")) return null
+        RandomAccessFile(file, "r").use { input ->
+            if (input.length() < 44) return null
+            val bytes = ByteArray(44)
+            input.readFully(bytes)
+            val header = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val size = header.getInt(40).toLong() and 0xffff_ffffL
+            if (String(bytes, 0, 4, Charsets.US_ASCII) != "RIFF" ||
+                String(bytes, 8, 8, Charsets.US_ASCII) != "WAVEfmt " ||
+                String(bytes, 36, 4, Charsets.US_ASCII) != "data" ||
+                header.getInt(16) != 16 || header.getShort(20).toInt() != 1 ||
+                header.getShort(22).toInt() != 1 || header.getInt(24) != 48000 ||
+                header.getShort(34).toInt() != 16 || size == 0L || size % 2 != 0L ||
+                size != input.length() - 44) return null
+            return Pcm(file, 48000, 1, size / 2, 44)
+        }
+    }
+
     private class PcmFrameReader(
         private val file: RandomAccessFile,
-        private val channels: Int
+        private val channels: Int,
+        private val dataOffset: Long = 0
     ) {
         private val frameBytes = channels * 2
         private val buffer = ByteArray(64 * 1024)
@@ -331,10 +369,10 @@ object AudioMixEngine {
         private var windowLength = 0
 
         fun sample(frame: Long, channel: Int): Int {
-            val bytePosition = frame * frameBytes + if (channels == 1) 0 else channel * 2
+            val bytePosition = dataOffset + frame * frameBytes + if (channels == 1) 0 else channel * 2
             if (bytePosition < windowStart || bytePosition + 2 > windowStart + windowLength) {
                 // Frame-aligned windows prevent a 16-bit sample straddling reads.
-                val aligned = (bytePosition / frameBytes) * frameBytes
+                val aligned = dataOffset + ((bytePosition - dataOffset) / frameBytes) * frameBytes
                 file.seek(aligned)
                 windowStart = aligned
                 windowLength = file.read(buffer)
@@ -390,6 +428,7 @@ object AudioMixEngine {
             var rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             var channels = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             var idle = 0
+            val chunk = ByteArray(32 * 1024)
             while (!outputDone) {
                 if (!inputDone) {
                     val index = decoder.dequeueInputBuffer(10000)
@@ -441,10 +480,12 @@ object AudioMixEngine {
                                 check(written + info.size <= MAX_PCM_BYTES_PER_TRACK) {
                                     "Audio terlalu panjang untuk mixing versi ini (maksimum 512 MB PCM per track)"
                                 }
-                                val chunk = ByteArray(info.size)
-                                buffer.get(chunk)
-                                out.write(chunk)
-                                written += chunk.size
+                                while (buffer.hasRemaining()) {
+                                    val size = minOf(buffer.remaining(), chunk.size)
+                                    buffer.get(chunk, 0, size)
+                                    out.write(chunk, 0, size)
+                                }
+                                written += info.size
                             }
                             outputDone = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                         } finally {

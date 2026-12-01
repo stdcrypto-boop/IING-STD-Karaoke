@@ -37,6 +37,15 @@ class WiredVocalMonitor(private val context: Context) {
     // intentional digital gain; the PCM loop clips safely to 16-bit range.
     fun setVolume(value: Float) { gain = value.coerceIn(0f, 2f) }
 
+    companion object {
+        fun usbAudioPresent(manager: AudioManager): Boolean =
+            manager.getDevices(AudioManager.GET_DEVICES_ALL).any {
+                it.type == AudioDeviceInfo.TYPE_USB_DEVICE ||
+                    it.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                    it.type == AudioDeviceInfo.TYPE_USB_ACCESSORY
+            }
+    }
+
     private fun wiredOutput(): AudioDeviceInfo? {
         val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         return manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull {
@@ -57,6 +66,11 @@ class WiredVocalMonitor(private val context: Context) {
         // open another microphone while that worker is winding down.
         if (worker?.isAlive == true) { lastError = "Monitor sebelumnya masih berhenti"; return false }
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) { lastError = "Izin mikrofon belum diberikan"; return false }
+        val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        if (usbAudioPresent(manager)) {
+            lastError = "LIVE OTG: gunakan monitor langsung soundcard. Suara balik aplikasi dinonaktifkan."
+            return false
+        }
         val device = wiredOutput() ?: run { lastError = "Output earphone atau USB tidak ditemukan"; return false }
         val rate = 48000
         val minInput = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
@@ -66,7 +80,6 @@ class WiredVocalMonitor(private val context: Context) {
         var pendingRecord: AudioRecord? = null
         var pendingTrack: AudioTrack? = null
         try {
-            val manager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
             val supportsRaw = android.os.Build.VERSION.SDK_INT >= 24 &&
                 manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
             val record = AudioRecord(
@@ -139,12 +152,12 @@ class WiredVocalMonitor(private val context: Context) {
                     }
                     var routeChecks = 0
                     while (active.get()) {
-                        if (wiredOutput() == null) {
-                            lastError = "Output earphone/USB terputus saat monitoring"
-                            break
-                        }
-                        if (++routeChecks >= 20) {
+                        if (++routeChecks >= 10) {
                             routeChecks = 0
+                            if (usbAudioPresent(manager)) {
+                                lastError = "LIVE OTG terdeteksi; gunakan monitor langsung soundcard."
+                                break
+                            }
                             if (preferred != null && record.routedDevice?.id != preferred.id) {
                                 lastError = "Input mikrofon monitor berpindah saat LIVE"
                                 break

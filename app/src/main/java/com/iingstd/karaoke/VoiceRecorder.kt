@@ -23,6 +23,13 @@ class VoiceRecorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private val wiredRecorder = WiredCaptureRecorder(context)
     private var wiredSession = false
+    var preferPcm = false
+    private var usesPcm = false
+    private var aacStartNanos = 0L
+    val captureStartNanos: Long get() = if (usesPcm) wiredRecorder.captureStartNanos else aacStartNanos
+    val captureTimeScale: Double get() = if (usesPcm) wiredRecorder.captureTimeScale else 1.0
+    val captureError: String? get() = if (usesPcm) wiredRecorder.failureMessage else null
+    val pcmRoute: String get() = if (usesPcm) wiredRecorder.routeNotice else ""
     var wiredMonitoringEnabled = false
     var studioDsp: StudioLiveDsp?
         get() = wiredRecorder.studioDsp
@@ -71,7 +78,8 @@ class VoiceRecorder(private val context: Context) {
     fun start(preferExternalMic: Boolean = false): Uri {
         routeNotice = ""
         check(!isRecording) { "Recording already in progress" }
-        if (wiredMonitoringEnabled || studioDsp != null) {
+        usesPcm = wiredMonitoringEnabled || studioDsp != null || preferPcm
+        if (usesPcm) {
             val uri = wiredRecorder.start(wiredMonitorVolume, microphoneSource, monitoring = wiredMonitoringEnabled)
             wiredSession = true
             paused = false
@@ -173,6 +181,7 @@ class VoiceRecorder(private val context: Context) {
                     // can differ, especially with analog adapters and Bluetooth.
                 }
                 r.start()
+                aacStartNanos = System.nanoTime()
                 if (Build.VERSION.SDK_INT >= 28) {
                     val routed = r.routedDevice
                     if (routed != null) {

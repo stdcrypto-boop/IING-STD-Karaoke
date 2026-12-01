@@ -90,3 +90,22 @@ Ship a stable Android karaoke application with a clean vocal recording, music mi
 - 2026-11-26 04:30 WIB: Commit `a6b7e33` separates Studio LIVE selection from digital preview activation in MainActivity.kt. Selecting Studio LIVE stops any previous preview (requires successful teardown) and leaves digital monitoring off until explicit button press. Clarified that physical effects and direct monitoring are separate. Read-back source checks passed: no automatic start in mode selector, explicit start remains, teardown guard present, recording DSP assignment unchanged. PR-only Actions lookup returned no runs for old HEAD `466da14` or new commit; push CI and device tests unverified. Recording still enables digital monitoring in Studio LIVE; VoiceRecorder currently couples WAV DSP capture to monitoring, so next step is decouple these safely and preserve DSP when monitoring is off. No APK installation requested; no release or health-check permissions changed.
 
 - 2026-11-27 05:24 WIB: Reviewed handoff, HEAD `ba1e43f`, VoiceRecorder/MainActivity/WiredCaptureRecorder and PR-only Actions lookup (empty). Recorded previously undocumented `ba1e43f` optional AudioTrack capture. Commits `f84f0c2` and `05b203ad` integrate it: Studio DSP selects WAV independently of monitor output; active explicit preview choice is sampled before teardown and passed into recording, while Soundcard LIVE fallback is unchanged. Read-back source assertions: 5/5 passed. PR-only Actions lookup for integration commit returned 0 runs; push CI and device tests remain unverified. No claim of audible effects or resolved doubling. Next: verify push build, inspect recording monitor state/UI and regression coverage; consolidate F999 NEO testing, signing and update-in-place remain open. No release or health-check permissions changed.
+
+## 2026-12-01 — LIVE OTG candidate
+
+Backup branch `backup-before-otg-mix` retains `983c78b`. Candidate branch keeps
+the existing offline ExoPlayer path, WAV mix and manual sliders. Software vocal
+monitoring is suppressed while USB audio is connected, including Studio LIVE.
+Studio gain/EQ/FX still apply to the captured vocal before export. For the F999
+NEO use the soundcard's direct headphone monitoring. Android cannot change
+the hardware monitor or determine whether its capture includes its own effects
+or mixes program audio into USB input.
+
+USB now prefers PCM with a confirmed Android input route. The recorder observes
+its available capture clock and the mixer uses ExoPlayer's playout-start
+estimate when available. The correction slider defaults to 253 ms and saves
+the chosen value. Long-take capture clock correction is bounded and ignored
+when stable timing is unavailable. WAV export avoids re-decoding its own PCM
+takes and applies bounded peak limiting. Added synthetic timing, EQ and mixing
+tests. USB latency, hardware loopback/bleed, and acoustic quality on the Xiaomi
+and F999 NEO require physical testing.

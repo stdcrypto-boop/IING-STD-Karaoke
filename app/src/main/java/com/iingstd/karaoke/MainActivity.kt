@@ -42,6 +42,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
+import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -55,6 +57,7 @@ private val Dark = Color(0xFF142333)
 private val BlueGreySurface = Color(0xFF243A4F)
 private val BlueGreyButton = Color(0xFF334C65)
 
+@androidx.annotation.OptIn(UnstableApi::class)
 class MainActivity : ComponentActivity() {
     private var incomingYouTubeLink by mutableStateOf<String?>(null)
 
@@ -164,8 +167,17 @@ class MainActivity : ComponentActivity() {
             var musicGain by remember { mutableFloatStateOf(0.85f) }
             var voiceGain by remember { mutableFloatStateOf(1.15f) }
             var vocalPriority by remember { mutableStateOf(true) }
-            var syncAdjustmentMs by remember { mutableFloatStateOf(0f) }
-            var autoMusicDelayMs by remember { mutableLongStateOf(0L) }
+            var syncAdjustmentMs by remember {
+                mutableFloatStateOf(recordingPrefs.getFloat("sync_adjustment_ms", 253f).coerceIn(-500f, 500f))
+            }
+            LaunchedEffect(Unit) {
+                snapshotFlow { syncAdjustmentMs }.collect {
+                    recordingPrefs.edit().putFloat("sync_adjustment_ms", it).apply()
+                }
+            }
+            var playbackRequestNanos by remember { mutableLongStateOf(0L) }
+            var playbackStartNanos by remember { mutableLongStateOf(0L) }
+            var backingStarted by remember { mutableStateOf(false) }
             var mixedFile by remember {
                 mutableStateOf(
                     recordingPrefs.getString("last_mix_path", null)?.let(::File)?.takeIf {
@@ -256,6 +268,7 @@ class MainActivity : ComponentActivity() {
 
             var sessionExternalAudio by remember { mutableStateOf(false) }
             fun beginRecording() {
+                if (mixing || recorder.isRecording) return
                 val studioMonitorRequested = studioLiveRequested && monitorEnabled && wiredMonitor.isActive()
                 if (!wiredMonitor.stop()) {
                     recordingStatus = "Monitor mikrofon masih berhenti. Tunggu sebentar lalu coba rekam lagi."
@@ -278,7 +291,8 @@ class MainActivity : ComponentActivity() {
                         player.setMediaItem(MediaItem.fromUri(song.uri))
                         player.prepare()
                     }
-                    // Always restart the backing track so a new take has a clean timeline.
+                    // Pause the existing stream before seeking so audio starts after capture.
+                    player.pause()
                     player.seekTo(0)
                     player.playbackParameters = PlaybackParameters(1f, 1f)
                     speed = 1f
@@ -298,7 +312,8 @@ class MainActivity : ComponentActivity() {
                     val hasWiredOutput = inputManager.getDevices(android.media.AudioManager.GET_DEVICES_OUTPUTS).any {
                         it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET ||
                             it.type == android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
-                            it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET
+                            it.type == android.media.AudioDeviceInfo.TYPE_USB_HEADSET ||
+                        it.type == android.media.AudioDeviceInfo.TYPE_USB_DEVICE
                     }
                     recordingOnPhone = !hasExternalInput && !hasWiredOutput
                     sessionExternalAudio = hasExternalInput
@@ -330,21 +345,23 @@ class MainActivity : ComponentActivity() {
                     recorder.microphoneSource = if (microphoneSource == "live") {
                         if (liveUsbInputAvailable) "usb" else "system"
                     } else microphoneSource
-                    // External soundcards often have zero-latency direct monitoring.
-                    // Smart mode avoids a second, delayed monitoring signal by default.
-                    // Explicit opt-in: software monitoring can be delayed on some USB soundcards.
-                    recorder.wiredMonitoringEnabled = if (studioLiveRequested) studioMonitorRequested else recordWithWiredMonitor && !hasExternalInput
+                    // The soundcard owns monitoring on LIVE OTG. Studio DSP still applies to WAV.
+                    val usbConnected = WiredVocalMonitor.usbAudioPresent(inputManager)
+                    recorder.preferPcm = when (recorder.microphoneSource) {
+                        "usb" -> true
+                        "auto" -> liveUsbInputAvailable
+                        else -> false
+                    }
+                    recorder.wiredMonitoringEnabled = !usbConnected &&
+                        if (studioLiveRequested) studioMonitorRequested else recordWithWiredMonitor && !hasExternalInput
                     recorder.studioDsp = if (studioLiveRequested) studioDsp.also { it.outputGain = studioVocalGain; it.reset() } else null
                     recorder.wiredMonitorVolume = if (studioLiveRequested) studioMonitorGain else monitorVolume
-                    val captureStartNs = android.os.SystemClock.elapsedRealtimeNanos()
                     recorder.start()
                     inputTooHot = false
-                    val playbackRequestNs = android.os.SystemClock.elapsedRealtimeNanos()
+                    backingStarted = false
+                    playbackStartNanos = 0L
+                    playbackRequestNanos = System.nanoTime()
                     player.play()
-                    // Estimate startup offset using monotonic timestamps. This does not
-                    // measure hardware latency; the manual fine-tuning control remains.
-                    autoMusicDelayMs = ((playbackRequestNs - captureStartNs) / 1_000_000L).coerceIn(0L, 2000L)
-                    recordingPrefs.edit().putLong("last_auto_music_delay_ms", autoMusicDelayMs).apply()
                     // The previous mix belongs to an older vocal take.
                     mixedFile = null
                     mixStatus = ""
@@ -356,9 +373,11 @@ class MainActivity : ComponentActivity() {
                     recordingSeconds = 0
                     recordingStatus = if (sessionMixCompatible && sessionSongUri?.let { Uri.parse(it).scheme in listOf("content", "file", "https") } == true) "Merekam vokal. Musik akan digabung otomatis setelah selesai." else "Merekam vokal saja. Putar MP3/MP4 lokal pada kecepatan normal agar musik bisa digabung otomatis."
                     if (recorder.routeNotice.isNotBlank()) recordingStatus += "\n" + recorder.routeNotice
+                    if (usbConnected) recordingStatus += "\nMonitoring: langsung dari soundcard LIVE OTG."
                 } catch (e: Exception) {
                     player.pause()
                     player.volume = volume
+                    if (recorder.isRecording) runCatching { recorder.stop() }
                     recordingStatus = "Gagal merekam: " + (e.message ?: "kesalahan audio")
                 }
             }
@@ -417,12 +436,44 @@ class MainActivity : ComponentActivity() {
             }
             DisposableEffect(player) {
                 val listener = object : Player.Listener {
+                    override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo,
+                                                         newPosition: Player.PositionInfo, reason: Int) {
+                        if (recording && backingStarted) {
+                            sessionMixCompatible = false
+                            sessionMixWarning = "Posisi musik berubah saat merekam"
+                        }
+                    }
+
+                    override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (!isPlaying && recording && backingStarted &&
+                            player.playbackState != Player.STATE_ENDED) {
+                            sessionMixCompatible = false
+                            sessionMixWarning = "Pemutaran musik terputus saat merekam"
+                        }
+                    }
+
                     override fun onPlayerError(exception: PlaybackException) {
                         error = "Tidak dapat memutar audio: " + (exception.message ?: "format atau jaringan tidak didukung")
                     }
                 }
+                val audioListener = object : AnalyticsListener {
+                    override fun onAudioPositionAdvancing(eventTime: AnalyticsListener.EventTime, playoutStartSystemTimeMs: Long) {
+                        if (!recording || backingStarted) return
+                        if (player.currentMediaItem?.localConfiguration?.uri?.toString() != sessionSongUri) return
+                        val ageMs = System.currentTimeMillis() - playoutStartSystemTimeMs
+                        if (ageMs !in -50L..2000L) return
+                        val estimate = System.nanoTime() - ageMs * 1_000_000L
+                        if (estimate < playbackRequestNanos - 50_000_000L) return
+                        playbackStartNanos = estimate
+                        backingStarted = true
+                    }
+                }
                 player.addListener(listener)
-                onDispose { player.removeListener(listener) }
+                player.addAnalyticsListener(audioListener)
+                onDispose {
+                    player.removeAnalyticsListener(audioListener)
+                    player.removeListener(listener)
+                }
             }
             LaunchedEffect(player) {
                 while (true) {
@@ -953,7 +1004,7 @@ class MainActivity : ComponentActivity() {
                         Text("Studio LIVE (uji coba: EQ real-time)", color = Color.White, fontSize = 12.sp)
                     }
                     if (studioLiveRequested) {
-                        Text("Studio LIVE: tekan AKTIFKAN MONITOR sebelum merekam untuk mendengar EQ langsung. Saat REKAM dimulai, monitor pratinjau berhenti dan pemrosesan yang sama diteruskan ke perekam. Gunakan earphone. Jika monitor langsung F999 NEO sudah terdengar, biarkan monitor digital nonaktif untuk menghindari suara ganda. Efek fisik dan monitor langsung adalah pengaturan perangkat yang terpisah.", color = Pink, fontSize = 12.sp)
+                        Text("LIVE OTG: dengarkan mikrofon langsung dari soundcard. Volume vokal, EQ dan efek Studio LIVE diterapkan ke rekaman. Pratinjau suara balik aplikasi tersedia untuk earphone kabel tanpa USB.", color = Pink, fontSize = 12.sp)
                         OutlinedButton(
                             onClick = {
                                 if (monitorEnabled) {
@@ -974,7 +1025,7 @@ class MainActivity : ComponentActivity() {
                             enabled = !recording,
                             modifier = Modifier.fillMaxWidth()
                         ) { Text(if (monitorEnabled) "⏹ Matikan Monitor Studio LIVE" else "🎧 Aktifkan Monitor Studio LIVE (sebelum rekam)") }
-                        Text(if (recording) "● EQ aktif pada rekaman; monitor mengikuti pilihan sebelum rekam." else if (monitorEnabled) "● EQ aktif pada monitor pratinjau." else "○ Tekan Aktifkan Monitor agar EQ terdengar sebelum merekam.", color = Color.LightGray, fontSize = 12.sp)
+                        Text(if (recording) "● EQ aktif pada rekaman." else if (monitorEnabled) "● EQ aktif pada monitor pratinjau." else "○ Suara balik aplikasi nonaktif.", color = Color.LightGray, fontSize = 12.sp)
                         if (!monitorEnabled && wiredMonitor.lastError.isNotBlank()) Text("⚠ ${wiredMonitor.lastError}", color = Color.Yellow, fontSize = 12.sp)
                         Text("🎚 Volume Vokal LIVE (monitor + rekaman): ${(studioVocalGain * 100).toInt()}%", color = Color.White)
                         Slider(value = studioVocalGain, onValueChange = { studioVocalGain = it; studioDsp.outputGain = it }, valueRange = 0f..2f, enabled = !soundcardSettingsLocked)
@@ -1025,7 +1076,7 @@ class MainActivity : ComponentActivity() {
                         Spacer(Modifier.width(8.dp))
                         Text(if (recordWithWiredMonitor) "Aktif: rekaman WAV + suara balik" else "Nonaktif: rekaman standar", color = Color.LightGray, fontSize = 12.sp)
                     }
-                    Text("LIVE OTG: aktifkan untuk memperkuat suara balik saat merekam melalui headphone/USB. Jika soundcard sudah memonitor mikrofon langsung, matikan monitoring perangkat agar tidak terdengar dobel, telat, atau bergema. Bila USB tidak mendukung jalur output, nonaktifkan opsi ini.", color = Color.LightGray, fontSize = 12.sp)
+                    Text("Suara balik aplikasi tersedia untuk earphone kabel tanpa USB. Pada LIVE OTG, gunakan earphone di soundcard.", color = Color.LightGray, fontSize = 12.sp)
                     Text("🎧 Suara balik vokal headphone kabel (uji monitoring)", color = Pink, fontWeight = FontWeight.Bold)
                     Text("Mode uji: dengarkan mikrofon melalui headphone kabel. Matikan sebelum merekam; monitoring dan rekaman bersamaan belum tersedia.", color = Color.LightGray, fontSize = 12.sp)
                     Text("Penguatan suara balik saat rekam: ${"%.1f".format(monitorVolume)}×", color = Color.LightGray, fontSize = 12.sp)
@@ -1037,7 +1088,7 @@ class MainActivity : ComponentActivity() {
                         else {
                             wiredMonitor.setVolume(monitorVolume)
                             monitorEnabled = wiredMonitor.start(if (microphoneSource == "live") "auto" else microphoneSource)
-                            recordingStatus = if (monitorEnabled) "Monitoring headphone kabel aktif (mode uji)." else "Hubungkan headphone kabel/USB dan periksa izin mikrofon."
+                            recordingStatus = if (monitorEnabled) "Monitoring headphone kabel aktif (mode uji)." else wiredMonitor.lastError
                         }
                     }, enabled = !recording, modifier = Modifier.fillMaxWidth()) { Text(if (monitorEnabled) "⏹ Matikan suara balik" else "🎧 Uji suara balik headphone") }
                     if (inputTooHot) {
@@ -1071,7 +1122,7 @@ class MainActivity : ComponentActivity() {
                             Text(title, color = Color.White, fontSize = 13.sp)
                         }
                     }
-                    Text("Jika HP terhubung ke port LIVE1 soundcard lewat kabel analog, pilih Soundcard LIVE. Port ACCOMPANY biasanya input musik, bukan keluaran mic ke HP. Matikan suara balik aplikasi; dengarkan monitor langsung dari soundcard.", color = Color.LightGray, fontSize = 12.sp)
+                    Text("Hubungkan Bonkyo F999 NEO melalui LIVE OTG dan dengarkan suara balik langsung dari soundcard.", color = Color.LightGray, fontSize = 12.sp)
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Checkbox(checked = studioNaturalVocal, onCheckedChange = { if (!recording && !soundcardSettingsLocked) studioNaturalVocal = it }, enabled = !recording && !soundcardSettingsLocked)
                         Text("Studio: vokal natural (hindari boost dan efek berlebihan)", color = Color.White, fontSize = 12.sp)
@@ -1083,8 +1134,14 @@ class MainActivity : ComponentActivity() {
                         if (recording) {
                             try {
                                 val saved = recorder.stop()
+                                val capturedStart = recorder.captureStartNanos.takeIf { it > 0L } ?: playbackRequestNanos
+                                val audioStart = playbackStartNanos.takeIf { it > 0L } ?: playbackRequestNanos
+                                val autoMusicDelayMs = AudioTiming.startDelayMs(capturedStart, audioStart)
+                                val captureTimeScale = recorder.captureTimeScale
                                 recording = false
                                 recordingPaused = false
+                                player.pause()
+                                player.volume = volume
                                 if (saved != null) {
                                     // Stop music together with the vocal take.
                                     // Small player clock drift or the backing reaching its end
@@ -1095,19 +1152,22 @@ class MainActivity : ComponentActivity() {
                                         sessionMixCompatible = false
                                         sessionMixWarning = "Sumber musik atau kecepatan berubah saat merekam"
                                     }
-                                    player.pause()
-                                    player.volume = volume
                                     lastRecording = saved
                                     recordingPrefs.edit()
                                         .putString("last_uri", saved.toString())
                                         .putString("last_backing_uri", sessionSongUri)
                                         .putString("last_backing_title", sessionSongTitle)
                                         .putLong("last_backing_start_ms", sessionStartPositionMs)
+                                        .putLong("last_auto_music_delay_ms", autoMusicDelayMs)
+                                        .putLong("last_capture_time_scale", captureTimeScale.toBits())
+                                        .putBoolean("last_playout_clock", playbackStartNanos > 0L)
+                                        .putBoolean("last_external_audio", sessionExternalAudio)
+                                        .putBoolean("last_studio_dsp", studioLiveRequested)
                                         .putBoolean("last_mix_compatible", sessionMixCompatible)
                                         .putString("last_mix_warning", sessionMixWarning)
                                         .apply()
                                 }
-                                recordingStatus = if (saved != null) "Vokal tersimpan. Menyiapkan hasil karaoke…" else "Rekaman gagal"
+                                recordingStatus = if (saved != null) "Vokal tersimpan. Menyiapkan hasil karaoke…" else "Rekaman gagal: " + (recorder.captureError ?: "mikrofon tidak mengirim audio")
                                 // A local backing track can be mixed after recording; the microphone
                                 // recording alone never contains ExoPlayer's music output.
                                 val backing = sessionSongUri?.let(Uri::parse)
@@ -1118,6 +1178,12 @@ class MainActivity : ComponentActivity() {
                                     // It cannot fully remove speaker bleed already in the mic signal.
                                     val selectedMusicGain = musicGain
                                     val selectedVoiceGain = voiceGain
+                                    val selectedDelay = autoMusicDelayMs + syncAdjustmentMs.toLong()
+                                    val cleanExternal = (smartAudioEnabled && sessionExternalAudio) || studioLiveRequested
+                                    val selectedSmooth = !cleanExternal && !studioNaturalVocal && smoothVocal
+                                    val selectedClarity = if (studioNaturalVocal) 0.15f else vocalClarity
+                                    val selectedNatural = !cleanExternal && studioNaturalVocal
+                                    val selectedPriority = vocalPriority
                                     mixing = true
                                     mixStatus = "Menggabungkan musik dan vokal otomatis…"
                                     mixScope.launch {
@@ -1130,12 +1196,10 @@ class MainActivity : ComponentActivity() {
                                                     AudioMixEngine.mixToWav(
                                                         this@MainActivity, backing, saved, backingStart,
                                                         destination, selectedMusicGain, selectedVoiceGain,
-                                                        if (smartAudioEnabled && sessionExternalAudio) false else if (studioNaturalVocal) false else smoothVocal,
-                                                        if (smartAudioEnabled && sessionExternalAudio) 0f else if (studioNaturalVocal) 0.15f else vocalClarity,
-                                                        if (smartAudioEnabled && sessionExternalAudio) false else studioNaturalVocal,
-                                                        autoMusicDelayMs + syncAdjustmentMs.toLong(),
-                                                        cleanExternal = smartAudioEnabled && sessionExternalAudio,
-                                                        vocalPriority = vocalPriority
+                                                        selectedSmooth, selectedClarity, selectedNatural,
+                                                        selectedDelay, cleanExternal = cleanExternal,
+                                                        vocalPriority = selectedPriority,
+                                                        captureTimeScale = captureTimeScale
                                                     )
                                                 } catch (e: Exception) {
                                                     destination.delete()
@@ -1157,15 +1221,22 @@ class MainActivity : ComponentActivity() {
                             } catch (e: Exception) {
                                 recording = false
                                 recordingPaused = false
+                                player.pause()
+                                player.volume = volume
                                 recordingStatus = "Gagal menyimpan rekaman: " + (e.message ?: "kesalahan audio")
                             }
                         } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                             beginRecording()
                         } else micPermission.launch(Manifest.permission.RECORD_AUDIO)
-                    }, modifier = Modifier.fillMaxWidth()) {
+                    }, enabled = !mixing, modifier = Modifier.fillMaxWidth()) {
                         Text(if (recording) "⏹ Selesai & simpan rekaman" else "🎙 Mulai rekaman baru (musik + vokal)")
                     }
                     Text(recordingStatus, color = Pink, fontSize = 13.sp)
+                    if (recording) {
+                        val route = recorder.pcmRoute
+                        if (route.isNotBlank()) Text(route, color = Color.LightGray, fontSize = 12.sp)
+                        recorder.captureError?.let { Text(it, color = Color.Yellow, fontSize = 12.sp) }
+                    }
                     if (recording) {
                         Text((if (recordingPaused) "⏸ DIJEDA  " else "● REC  ") + formatTime(recordingSeconds * 1000), color = Pink, fontWeight = FontWeight.Bold)
                         OutlinedButton(onClick = {
@@ -1255,7 +1326,8 @@ class MainActivity : ComponentActivity() {
                             Text("Utamakan vokal: musik otomatis sedikit mengecil saat bernyanyi", color = Color.LightGray, fontSize = 12.sp)
                         }
                         Text("Sesudah mengubah penguatan, tekan Gabungkan Vokal dan Musik lagi. Slider tidak mengubah file hasil mixing lama secara langsung.", color = Color.LightGray, fontSize = 12.sp)
-                        Text("Sinkronisasi awal terukur: ${recordingPrefs.getLong("last_auto_music_delay_ms", 0L)} ms (perkiraan waktu mulai, tanpa acuan tetap)", color = Color.LightGray, fontSize = 12.sp)
+                        Text("Perkiraan awal musik: ${recordingPrefs.getLong("last_auto_music_delay_ms", 0L)} ms • " +
+                            if (recordingPrefs.getBoolean("last_playout_clock", false)) "jam pemutar" else "waktu permintaan putar", color = Color.LightGray, fontSize = 12.sp)
                         Text("Koreksi sinkronisasi musik: ${syncAdjustmentMs.toInt()} ms (geser kanan untuk menunda musik)", color = Color.LightGray)
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             OutlinedButton(onClick = { syncAdjustmentMs = (syncAdjustmentMs - 1f).coerceAtLeast(-500f) }) { Text("−1 ms") }
@@ -1289,6 +1361,10 @@ class MainActivity : ComponentActivity() {
                                 val selectedVoiceGain = voiceGain
                                 val selectedSyncMs = syncAdjustmentMs.toLong()
                                 val selectedAutoDelayMs = recordingPrefs.getLong("last_auto_music_delay_ms", 0L)
+                                val captureTimeScale = Double.fromBits(recordingPrefs.getLong("last_capture_time_scale", 1.0.toBits()))
+                                val external = recordingPrefs.getBoolean("last_external_audio", sessionExternalAudio)
+                                val cleanExternal = (smartAudioEnabled && external) || recordingPrefs.getBoolean("last_studio_dsp", false)
+                                val selectedPriority = vocalPriority
                                 val selectedBackingStartMs = recordingPrefs.getLong("last_backing_start_ms", 0L)
                                 mixing = true
                                 mixStatus = "Memproses audio di perangkat…"
@@ -1308,11 +1384,12 @@ class MainActivity : ComponentActivity() {
                                                     selectedMusicGain,
                                                     selectedVoiceGain,
                                                     smoothVocal = false,
-                                                    vocalClarity = if (smartAudioEnabled && sessionExternalAudio) 0f else 0.15f,
-                                                    naturalStudio = !(smartAudioEnabled && sessionExternalAudio),
+                                                    vocalClarity = if (cleanExternal) 0f else 0.15f,
+                                                    naturalStudio = !cleanExternal,
                                                     musicDelayMs = selectedAutoDelayMs + selectedSyncMs,
-                                                    cleanExternal = smartAudioEnabled && sessionExternalAudio,
-                                                    vocalPriority = vocalPriority
+                                                    cleanExternal = cleanExternal,
+                                                    vocalPriority = selectedPriority,
+                                                    captureTimeScale = captureTimeScale
                                                 )
                                             } catch (e: Exception) {
                                                 destination.delete()
