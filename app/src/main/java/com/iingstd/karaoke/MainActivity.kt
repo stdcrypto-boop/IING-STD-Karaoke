@@ -161,6 +161,34 @@ class MainActivity : ComponentActivity() {
             val mixScope = rememberCoroutineScope()
             var mixing by remember { mutableStateOf(false) }
             var mixStatus by remember { mutableStateOf("") }
+            var videoMode by remember { mutableStateOf(false) }
+            var sessionVideoMode by remember { mutableStateOf(false) }
+            var takeTimeMs by remember { mutableLongStateOf(0L) }
+            var videoExporting by remember { mutableStateOf(false) }
+            var videoProgress by remember { mutableIntStateOf(0) }
+            var videoStatus by remember { mutableStateOf("") }
+            var videoFile by remember {
+                mutableStateOf(recordingPrefs.getString("last_video_path", null)
+                    ?.let(::File)?.takeIf { it.isFile })
+            }
+            var pendingVideoSave by remember { mutableStateOf<File?>(null) }
+            val saveVideo = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("video/mp4")) { uri ->
+                val file = pendingVideoSave
+                pendingVideoSave = null
+                if (file != null && uri != null) mixScope.launch {
+                    videoStatus = try {
+                        withContext(Dispatchers.IO) {
+                            val stream = contentResolver.openOutputStream(uri) ?: error("Berkas tujuan tidak dapat dibuka")
+                            stream.use { output -> file.inputStream().use { it.copyTo(output) } }
+                        }
+                        "Salinan MP4 tersimpan."
+                    } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                        throw cancelled
+                    } catch (e: Exception) {
+                        "Gagal menyimpan salinan MP4. Video asli hasil ekspor masih tersedia."
+                    }
+                }
+            }
             var musicGain by remember { mutableFloatStateOf(0.85f) }
             var voiceGain by remember { mutableFloatStateOf(1.15f) }
             var vocalPriority by remember { mutableStateOf(true) }
@@ -349,6 +377,9 @@ class MainActivity : ComponentActivity() {
                     mixedFile = null
                     mixStatus = ""
                     recordingPrefs.edit().remove("last_mix_path").apply()
+                    sessionVideoMode = videoMode
+                    takeTimeMs = System.currentTimeMillis()
+                    if (sessionVideoMode) videoStatus = ""
                     recording = true
                     recordingPaused = false
                     recordingPausedMs = 0L
@@ -1079,6 +1110,14 @@ class MainActivity : ComponentActivity() {
                     Text("Sambungkan Bonkyo F999 NEO melalui OTG sebelum menekan Rekam. Bluetooth hanya digunakan sebagai mikrofon bila Android mendukung input audionya. Musik lokal tetap digabung otomatis setelah rekaman.",
                         color = Color.LightGray, fontSize = 12.sp)
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(selected = !videoMode, onClick = { videoMode = false },
+                            enabled = !recording && !videoExporting, label = { Text("AUDIO") })
+                        FilterChip(selected = videoMode, onClick = { videoMode = true },
+                            enabled = !recording && !videoExporting, label = { Text("VIDEO MP4") })
+                    }
+                    if (videoMode) Text("Pilih video karaoke dari penyimpanan HP untuk ekspor otomatis.",
+                        color = Color.LightGray, fontSize = 12.sp)
                     Button(onClick = {
                         if (recording) {
                             try {
@@ -1114,6 +1153,15 @@ class MainActivity : ComponentActivity() {
                                 if (saved != null && sessionMixCompatible && backing != null &&
                                     (backing.scheme == "content" || backing.scheme == "file" || backing.scheme == "https")) {
                                     val backingStart = sessionStartPositionMs
+                                    val exportVideo = sessionVideoMode && backing.scheme in listOf("content", "file")
+                                    val videoTitle = sessionSongTitle
+                                    val videoTakeTime = takeTimeMs
+                                    if (sessionVideoMode && !exportVideo) videoStatus = "MP4 memerlukan video lokal."
+                                    if (exportVideo) {
+                                        videoExporting = true
+                                        videoProgress = 0
+                                        videoStatus = "Menunggu hasil mix WAV…"
+                                    }
                                     // Phone-speaker mode prioritizes vocals and lowers clean backing gain.
                                     // It cannot fully remove speaker bleed already in the mic signal.
                                     val selectedMusicGain = musicGain
@@ -1145,9 +1193,29 @@ class MainActivity : ComponentActivity() {
                                             mixedFile = result
                                             recordingPrefs.edit().putString("last_mix_path", result.absolutePath).apply()
                                             mixStatus = "Hasil karaoke (musik + vokal) siap: ${result.name}"
+                                            if (exportVideo) {
+                                                videoStatus = "Mengekspor MP4…"
+                                                try {
+                                                    val video = OfflineVideoExporter.export(
+                                                        this@MainActivity, backing, result, backingStart,
+                                                        videoTitle, videoTakeTime
+                                                    ) { videoProgress = it }
+                                                    videoFile = video
+                                                    recordingPrefs.edit().putString("last_video_path", video.absolutePath).apply()
+                                                    videoStatus = "MP4 siap: ${video.name}"
+                                                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                                                    throw cancelled
+                                                } catch (e: Exception) {
+                                                    videoStatus = "Ekspor MP4 gagal: ${e.message ?: "format tidak didukung"}. Mix WAV tetap tersimpan."
+                                                }
+                                            }
                                         } catch (e: Exception) {
                                             mixStatus = "Penggabungan otomatis gagal: ${e.message ?: "format tidak didukung"}. Vokal asli tetap tersimpan."
                                         } finally {
+                                            if (exportVideo) {
+                                                videoExporting = false
+                                                if (videoStatus == "Menunggu hasil mix WAV…") videoStatus = "MP4 belum dibuat karena mix WAV gagal."
+                                            }
                                             mixing = false
                                         }
                                     }
@@ -1159,10 +1227,12 @@ class MainActivity : ComponentActivity() {
                                 recordingPaused = false
                                 recordingStatus = "Gagal menyimpan rekaman: " + (e.message ?: "kesalahan audio")
                             }
+                        } else if (videoExporting) {
+                            return@Button
                         } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                             beginRecording()
                         } else micPermission.launch(Manifest.permission.RECORD_AUDIO)
-                    }, modifier = Modifier.fillMaxWidth()) {
+                    }, enabled = recording || !videoExporting, modifier = Modifier.fillMaxWidth()) {
                         Text(if (recording) "⏹ Selesai & simpan rekaman" else "🎙 Mulai rekaman baru (musik + vokal)")
                     }
                     Text(recordingStatus, color = Pink, fontSize = 13.sp)
@@ -1365,6 +1435,41 @@ class MainActivity : ComponentActivity() {
                             }, modifier = Modifier.fillMaxWidth()) { Text("↗ Bagikan hasil mixing") }
                         }
                         if (mixStatus.isNotBlank()) Text(mixStatus, color = Color.LightGray)
+                    }
+                    if (videoExporting) {
+                        LinearProgressIndicator(progress = { videoProgress / 100f }, modifier = Modifier.fillMaxWidth())
+                        Text("Ekspor video $videoProgress%", color = Color.LightGray)
+                    }
+                    if (videoStatus.isNotBlank()) Text(videoStatus, color = Color.LightGray)
+                    if (!recording && !videoExporting) videoFile?.let { file ->
+                        OutlinedButton(onClick = {
+                            val previewUri = Uri.fromFile(file)
+                            localVideoUri = previewUri.toString()
+                            player.setMediaItem(MediaItem.fromUri(previewUri))
+                            player.prepare()
+                            player.play()
+                            track = "Video karaoke"
+                        }) { Text("Putar video MP4") }
+                        OutlinedButton(onClick = {
+                            pendingVideoSave = file
+                            saveVideo.launch(file.name)
+                        }) { Text("Simpan salinan MP4") }
+                        OutlinedButton(onClick = {
+                            try {
+                                val uri = FileProvider.getUriForFile(
+                                    this@MainActivity, "com.iingstd.karaoke.fileprovider", file
+                                )
+                                val intent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "video/mp4"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    clipData = android.content.ClipData.newUri(contentResolver, "Video karaoke", uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                startActivity(Intent.createChooser(intent, "Bagikan video karaoke"))
+                            } catch (e: Exception) {
+                                videoStatus = "Video tidak dapat dibagikan."
+                            }
+                        }) { Text("Bagikan MP4") }
                     }
                     if (recordingStatus.isNotBlank()) Text(recordingStatus, color = Color.LightGray)
                     Text("Rekaman saat ini hanya suara mikrofon, belum dicampur dengan musik.", color = Color.LightGray, fontSize = 12.sp)
