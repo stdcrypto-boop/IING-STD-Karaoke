@@ -1,39 +1,44 @@
 package com.iingstd.karaoke
 
 import android.content.Context
+import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Environment
 import androidx.annotation.OptIn
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultMuxer
 import androidx.media3.transformer.EditedMediaItem
 import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import androidx.media3.muxer.Muxer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.RandomAccessFile
+import java.nio.ByteBuffer
 import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 @OptIn(UnstableApi::class)
 internal object OfflineVideoExporter {
-    private data class Range(val endMs: Long, val mixDurationMs: Long)
 
     suspend fun export(
         context: Context,
         source: Uri,
         mix: File,
         startMs: Long,
+        musicDelayMs: Long,
         title: String?,
         recordedAtMs: Long,
         progress: (Int) -> Unit
@@ -42,8 +47,7 @@ internal object OfflineVideoExporter {
         val range = withContext(Dispatchers.IO) {
             val videoDurationMs = videoDurationMs(context, source)
             val mixDurationMs = mixDurationMs(mix)
-            require(startMs >= 0 && startMs < videoDurationMs) { "Posisi mulai melewati durasi video" }
-            Range(startMs + minOf(mixDurationMs, videoDurationMs - startMs), mixDurationMs)
+            VideoExportTiming.calculate(startMs, videoDurationMs, mixDurationMs, musicDelayMs)
         }
         val directory = File(context.getExternalFilesDir(Environment.DIRECTORY_MUSIC), "IING STD Karaoke")
         check(directory.isDirectory || directory.mkdirs()) { "Folder video tidak tersedia" }
@@ -56,15 +60,15 @@ internal object OfflineVideoExporter {
         try {
             // An arbitrary cut can start between keyframes. Let the encoder trim
             // that case instead of moving the video earlier than the recording.
-            if (startMs == 0L) {
+            if (range.startMs == 0L) {
                 try {
-                    transform(context, source, mix, startMs, range, partial, true, progress)
+                    transform(context, source, mix, range, partial, true, progress)
                 } catch (failure: ExportException) {
                     partial.delete()
-                    transform(context, source, mix, startMs, range, partial, false, progress)
+                    transform(context, source, mix, range, partial, false, progress)
                 }
             } else {
-                transform(context, source, mix, startMs, range, partial, false, progress)
+                transform(context, source, mix, range, partial, false, progress)
             }
             withContext(Dispatchers.IO) {
                 verifyTracks(context, partial)
@@ -81,25 +85,24 @@ internal object OfflineVideoExporter {
         context: Context,
         source: Uri,
         mix: File,
-        startMs: Long,
-        range: Range,
+        range: VideoExportTiming,
         output: File,
         transmux: Boolean,
         progress: (Int) -> Unit
     ) = withContext(Dispatchers.Main.immediate) {
-        val video = EditedMediaItem.Builder(clipped(source, startMs, range.endMs))
+        val video = EditedMediaItem.Builder(clipped(source, range.startMs, range.endMs))
             .setRemoveAudio(true).build()
-        val durationMs = range.endMs - startMs
-        val audioItem = if (durationMs < range.mixDurationMs) clipped(Uri.fromFile(mix), 0, durationMs)
+        val audioItem = if (range.durationMs < range.mixDurationMs) clipped(Uri.fromFile(mix), 0, range.durationMs)
             else MediaItem.fromUri(Uri.fromFile(mix))
         val audio = EditedMediaItem.Builder(audioItem).setRemoveVideo(true).build()
         val composition = Composition.Builder(
-            listOf(EditedMediaItemSequence(listOf(video)), EditedMediaItemSequence(listOf(audio)))
+            listOf(EditedMediaItemSequence.Builder(video).build(), EditedMediaItemSequence.Builder(audio).build())
         ).setTransmuxVideo(transmux).build()
         var done = false
         var error: ExportException? = null
         val transformer = Transformer.Builder(context.applicationContext)
             .setAudioMimeType(MimeTypes.AUDIO_AAC)
+            .setMuxerFactory(videoMuxer(range))
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     done = true
@@ -122,6 +125,35 @@ internal object OfflineVideoExporter {
             error?.let { throw it }
         } finally {
             if (!done) transformer.cancel()
+        }
+    }
+
+    private fun videoMuxer(range: VideoExportTiming): Muxer.Factory {
+        val factory = DefaultMuxer.Factory().setVideoDurationUs(range.durationMs * 1000)
+        if (range.videoLeadMs == 0L) return factory
+        return object : Muxer.Factory by factory {
+            override fun create(path: String): Muxer {
+                val muxer = factory.create(path)
+                return object : Muxer by muxer {
+                    private var videoTrack: Muxer.TrackToken? = null
+
+                    override fun addTrack(format: Format): Muxer.TrackToken =
+                        muxer.addTrack(format).also {
+                            if (MimeTypes.isVideo(format.sampleMimeType)) videoTrack = it
+                        }
+
+                    override fun writeSampleData(
+                        trackToken: Muxer.TrackToken, byteBuffer: ByteBuffer, bufferInfo: MediaCodec.BufferInfo
+                    ) {
+                        // Move only the picture to match the backing already delayed in the WAV.
+                        val timing = if (trackToken == videoTrack) MediaCodec.BufferInfo().apply {
+                            set(bufferInfo.offset, bufferInfo.size,
+                                bufferInfo.presentationTimeUs + range.videoLeadMs * 1000, bufferInfo.flags)
+                        } else bufferInfo
+                        muxer.writeSampleData(trackToken, byteBuffer, timing)
+                    }
+                }
+            }
         }
     }
 

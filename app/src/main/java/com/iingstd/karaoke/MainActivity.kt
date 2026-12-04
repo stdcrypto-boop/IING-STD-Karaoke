@@ -1154,6 +1154,7 @@ class MainActivity : ComponentActivity() {
                                     (backing.scheme == "content" || backing.scheme == "file" || backing.scheme == "https")) {
                                     val backingStart = sessionStartPositionMs
                                     val exportVideo = sessionVideoMode && backing.scheme in listOf("content", "file")
+                                    val videoMusicDelayMs = autoMusicDelayMs + syncAdjustmentMs.toLong()
                                     val videoTitle = sessionSongTitle
                                     val videoTakeTime = takeTimeMs
                                     if (sessionVideoMode && !exportVideo) videoStatus = "MP4 memerlukan video lokal."
@@ -1198,7 +1199,7 @@ class MainActivity : ComponentActivity() {
                                                 try {
                                                     val video = OfflineVideoExporter.export(
                                                         this@MainActivity, backing, result, backingStart,
-                                                        videoTitle, videoTakeTime
+                                                        videoMusicDelayMs, videoTitle, videoTakeTime
                                                     ) { videoProgress = it }
                                                     videoFile = video
                                                     recordingPrefs.edit().putString("last_video_path", video.absolutePath).apply()
