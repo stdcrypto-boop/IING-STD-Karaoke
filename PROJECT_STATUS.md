@@ -94,3 +94,10 @@ Ship a stable Android karaoke application with a clean vocal recording, music mi
 ## Offline MP4 candidate
 
 The export is downstream of the existing automatic WAV mix. It replaces the source audio, clips the visual track using the backing start offset and recorded WAV duration, and uses AAC for the finished mix. The copied video path is attempted for a zero-offset take. Transformer may encode video for a nonzero trim or incompatible copy. The shorter of the visual range and WAV is used for MP4; the complete WAV remains available. Physical A/V timing and Bonkyo regression checks still require the device. The firmware/driver path, capture, monitoring, EQ and compensation values have not been edited. The current main branch stores the existing manual sync setting rather than hardcoding 253 ms. Watermark is not applied.
+
+### Device acceptance
+
+1. Record a short local MP4 take at the existing manual sync setting. With VIDEO MP4 selected, verify that both the WAV and playable MP4 are produced.
+2. Check the exported video's picture, orientation and lyrics. Compare two clear visual/audio cues near opposite ends of the take to check offset and drift, and compare the AAC soundtrack against its WAV mix for duplicate backing or clipping.
+3. Repeat with a short audio-only take and a video that the device cannot export. Verify that both WAV outputs remain usable, and test preview, document export, and sharing on a successful MP4.
+4. Confirm that the existing monitor choice, LIVE OTG routing, and sync adjustment behave as in the baseline before installing this as a production update.
