@@ -101,3 +101,7 @@ The export is downstream of the existing automatic WAV mix. It replaces the sour
 2. Check the exported video's picture, orientation and lyrics. Compare two clear visual/audio cues near opposite ends of the take to check offset and drift, and compare the AAC soundtrack against its WAV mix for duplicate backing or clipping.
 3. Repeat with a short audio-only take and a video that the device cannot export. Verify that both WAV outputs remain usable, and test preview, document export, and sharing on a successful MP4.
 4. Confirm that the existing monitor choice, LIVE OTG routing, and sync adjustment behave as in the baseline before installing this as a production update.
+
+### APK verification
+
+The side-by-side debug build at 637136d passed assembleDebug and all 20 JVM tests. APK Signature Scheme v2, archive integrity and the package/provider identity com.iingstd.karaoke.videotest were checked. Build with -PkaraokeVideoTest=true to use that identity. The existing AUDIO workflows remain part of the candidate. Playback, codec compatibility, audio balance and Bonkyo LIVE OTG regression still require Android device validation.
