@@ -107,10 +107,15 @@ class MainActivity : ComponentActivity() {
             var recordingPaused by remember { mutableStateOf(false) }
             var microphoneLevel by remember { mutableFloatStateOf(0f) }
             var inputTooHot by remember { mutableStateOf(false) }
+            var inputTooQuiet by remember { mutableStateOf(false) }
             LaunchedEffect(recording, recordingPaused) {
                 var consecutiveHotPeaks = 0
+                var lastSignalAt = android.os.SystemClock.elapsedRealtime()
                 while (recording) {
                     microphoneLevel = if (recordingPaused) 0f else recorder.peakLevel()
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (recordingPaused || microphoneLevel >= AudioMixEngine.MIC_SIGNAL_FLOOR / 32768f) lastSignalAt = now
+                    inputTooQuiet = !recordingPaused && now - lastSignalAt >= 3000
                     // MediaRecorder.maxAmplitude reports the largest peak since the
                     // previous read. Sustained near-full-scale input indicates a
                     // likely clipped soundcard/ADC signal, not a mixing issue.
@@ -120,6 +125,7 @@ class MainActivity : ComponentActivity() {
                     delay(120)
                 }
                 microphoneLevel = 0f
+                inputTooQuiet = false
             }
             var externalMic by remember { mutableStateOf(false) }
             var microphoneSource by remember { mutableStateOf("auto") }
@@ -1090,6 +1096,10 @@ class MainActivity : ComponentActivity() {
                         else "Mulai merekam untuk melihat level mikrofon",
                         color = Color.LightGray, fontSize = 12.sp
                     )
+                    if (inputTooQuiet) Text(
+                        "Sinyal input sangat rendah selama 3 detik. Cek level mic dan jalur Bonkyo LIVE OTG.",
+                        color = Color.Yellow, fontSize = 13.sp
+                    )
                     OutlinedButton(onClick = { showMicOptions = !showMicOptions }, shape = RoundedCornerShape(24.dp)) {
                         Text(if (showMicOptions) "▴ Tutup pengaturan mikrofon" else "🎙 Pilihan mikrofon")
                     }
@@ -1146,7 +1156,13 @@ class MainActivity : ComponentActivity() {
                                         .putString("last_mix_warning", sessionMixWarning)
                                         .apply()
                                 }
-                                recordingStatus = if (saved != null) "Vokal tersimpan. Menyiapkan hasil karaoke…" else "Rekaman gagal"
+                                recordingStatus = when {
+                                    saved != null && recorder.stopNotice.isNotBlank() ->
+                                        "Audio mic parsial tersimpan: ${recorder.stopNotice}"
+                                    saved != null -> "Audio mic tersimpan. Menyiapkan hasil karaoke…"
+                                    recorder.stopNotice.isNotBlank() -> recorder.stopNotice
+                                    else -> "Rekaman gagal"
+                                }
                                 // A local backing track can be mixed after recording; the microphone
                                 // recording alone never contains ExoPlayer's music output.
                                 val backing = sessionSongUri?.let(Uri::parse)
@@ -1279,9 +1295,10 @@ class MainActivity : ComponentActivity() {
                         OutlinedButton(onClick = {
                             try {
                                 val share = Intent(Intent.ACTION_SEND).apply {
-                                    type = "audio/mp4"
                                     val source = lastRecording!!
-                                    val shareUri = if (source.scheme == "file" && Build.VERSION.SDK_INT < 29) {
+                                    type = if (source.scheme == "file" && source.path?.endsWith(".wav", true) == true)
+                                        "audio/wav" else "audio/mp4"
+                                    val shareUri = if (source.scheme == "file") {
                                         FileProvider.getUriForFile(this@MainActivity,
                                             "$packageName.fileprovider",
                                             File(requireNotNull(source.path)))
@@ -1294,7 +1311,7 @@ class MainActivity : ComponentActivity() {
                             } catch (e: Exception) {
                                 recordingStatus = "Tidak dapat membagikan rekaman: " + (e.message ?: "kesalahan")
                             }
-                        }, modifier = Modifier.fillMaxWidth()) { Text("↗ Bagikan rekaman terakhir") }
+                        }, modifier = Modifier.fillMaxWidth()) { Text("↗ Bagikan audio mic mentah") }
                     }
                     if (!recording && lastRecording != null) {
                         val backingUri = recordingPrefs.getString("last_backing_uri", null)

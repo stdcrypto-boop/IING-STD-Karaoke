@@ -105,3 +105,11 @@ The export is downstream of the existing automatic WAV mix. It replaces the sour
 ### APK verification
 
 The side-by-side debug build at 637136d passed assembleDebug and all 20 JVM tests. APK Signature Scheme v2, archive integrity and the package/provider identity com.iingstd.karaoke.videotest were checked. Build with -PkaraokeVideoTest=true to use that identity. The existing AUDIO workflows remain part of the candidate. Playback, codec compatibility, audio balance and Bonkyo LIVE OTG regression still require Android device validation.
+
+## Video Test vocal-loss triage and release hold
+
+On-device report: MP3 and MP4 contain music without audible vocal. The Video Test source and checkpoint 983c78b used the same AudioRecord/MediaRecorder, gain, DSP and master WAV engine. The test package has separate preferences. The original microphone file from the affected take has not been obtained, so the physical cause is still open.
+
+The candidate preserves valid partial LIVE WAVs, makes the separate take shareable through FileProvider, warns after three seconds of low signal and rejects master output if a decoded mic signal or its contribution to the PCM master is too low. The detector measures signal, not human voice identity. Fixed PCM16 LIVE WAVs are read directly, while other recordings still use the existing Android decoder. Mixer DSP, UI gains, route selection and timing/compensation remain the same.
+
+Host test: independent 370 Hz stereo 44.1 kHz backing and 997 Hz mono 48 kHz microphone inputs, plus a zero-input control. The production PCM mixer made a stereo 48 kHz, 2 s WAV containing both signals with 253 ms backing delay, and rejected the zero-input master while preserving its microphone WAV. FFmpeg transcodes from the resulting master retained both frequencies in MP3 and MP4/AAC. That check does not exercise Android's on-device encoder or Bonkyo hardware. APK is on hold until the raw affected take or physical reproduction identifies where its vocal was lost.

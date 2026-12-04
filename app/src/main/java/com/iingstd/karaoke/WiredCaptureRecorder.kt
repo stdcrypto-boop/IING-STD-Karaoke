@@ -27,6 +27,8 @@ class WiredCaptureRecorder(private val context: Context) {
     private var playback: AudioTrack? = null
     private var file: File? = null
     private var failure: Throwable? = null
+    var stopNotice = ""
+        private set
     @Volatile private var monitorSmoothGain = 1f
 
     fun setMonitorVolume(gain: Float) { monitorGain = gain.coerceIn(0f, 2f)
@@ -94,6 +96,7 @@ class WiredCaptureRecorder(private val context: Context) {
             playback = output
             monitorGain = gain.coerceIn(0f, 2f)
             failure = null
+            stopNotice = ""
             paused.set(false)
             running.set(true)
             val capture = requireNotNull(input)
@@ -193,10 +196,17 @@ class WiredCaptureRecorder(private val context: Context) {
                             }
                             }
                         }
-                        writeHeader(wav, bytes, rate)
                     }
                 } catch (t: Throwable) { failure = t }
                 finally {
+                    if (bytes > 0L) {
+                        runCatching {
+                            RandomAccessFile(destination, "rw").use { wav ->
+                                wav.setLength(44L + bytes)
+                                writeHeader(wav, bytes, rate)
+                            }
+                        }.onFailure { failure = it }
+                    }
                     running.set(false)
                     runCatching { capture.stop() }
                     runCatching { monitor?.pause() }
@@ -227,11 +237,11 @@ class WiredCaptureRecorder(private val context: Context) {
         thread = null; record = null; playback = null
         val finished = file
         file = null
-        if (failure != null || finished == null || finished.length() <= 44L) {
-            finished?.delete()
-            return null
-        }
-        return Uri.fromFile(finished)
+        stopNotice = failure?.message.orEmpty()
+        if (finished == null || finished.length() <= 44L) return null
+        val validHeader = runCatching { RandomAccessFile(finished, "r").use { it.readInt() == 0x52494646 } }
+            .getOrDefault(false)
+        return if (validHeader) Uri.fromFile(finished) else null
     }
 
     private fun writeHeader(wav: RandomAccessFile, dataBytes: Long, sampleRate: Int) {

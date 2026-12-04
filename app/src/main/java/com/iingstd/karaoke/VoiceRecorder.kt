@@ -31,6 +31,8 @@ class VoiceRecorder(private val context: Context) {
     fun updateLiveMonitorVolume(value: Float) { wiredMonitorVolume = value; wiredRecorder.setMonitorVolume(value) }
     /** auto, system (analog LIVE), usb, headset, or phone */
     var microphoneSource = "auto"
+    var stopNotice: String = ""
+        private set
     var routeNotice: String = ""
         private set
     private var output: Uri? = null
@@ -70,6 +72,7 @@ class VoiceRecorder(private val context: Context) {
 
     fun start(preferExternalMic: Boolean = false): Uri {
         routeNotice = ""
+        stopNotice = ""
         check(!isRecording) { "Recording already in progress" }
         if (wiredMonitoringEnabled || studioDsp != null) {
             val uri = wiredRecorder.start(wiredMonitorVolume, microphoneSource, monitoring = wiredMonitoringEnabled)
@@ -216,6 +219,7 @@ class VoiceRecorder(private val context: Context) {
     fun stop(): Uri? {
         if (wiredSession) {
             val result = try { wiredRecorder.stop() } finally { wiredSession = false; paused = false }
+            stopNotice = wiredRecorder.stopNotice
             return result
         }
         val active = recorder ?: return null

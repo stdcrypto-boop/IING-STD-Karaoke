@@ -51,7 +51,32 @@ object AudioMixEngine {
                 Uri.fromFile(remote)
             } else backingUri
             val backing = decode(context, resolvedBacking, backingTemp)
-            val voice = decode(context, voiceUri, vocalTemp)
+            val voice = recorderWav(voiceUri)?.let { readRecorderWav(it, vocalTemp) }
+                ?: decode(context, voiceUri, vocalTemp)
+            return mixDecodedPcm(backing, voice, backingStartMs, destination, backingGain, voiceGain,
+                smoothVocal, vocalClarity, naturalStudio, musicDelayMs, cleanExternal, vocalPriority)
+        } catch (e: Exception) {
+            destination.delete()
+            throw e
+        } finally {
+            backingTemp.delete()
+            voiceTemp?.delete()
+            remoteBackingTemp?.delete()
+        }
+    }
+
+    internal const val MIC_SIGNAL_FLOOR = 32
+
+    private fun quantize(combined: Double, fade: Float, clean: Boolean): Int =
+        ((if (clean) combined.coerceIn(-0.98, 0.98) else softLimit(combined)) * fade * 32767.0)
+            .toInt().coerceIn(-32768, 32767)
+
+    internal fun mixDecodedPcm(
+        backing: Pcm, voice: Pcm, backingStartMs: Long, destination: File,
+        backingGain: Float, voiceGain: Float, smoothVocal: Boolean, vocalClarity: Float,
+        naturalStudio: Boolean, musicDelayMs: Long, cleanExternal: Boolean, vocalPriority: Boolean
+    ): File {
+        try {
             val rate = voice.sampleRate
             require(rate > 0 && backing.sampleRate > 0) { "Sample rate audio tidak valid" }
             require(voice.frames > 0 && voice.frames <= (Int.MAX_VALUE.toLong() - 44L) / 4L) {
@@ -67,6 +92,10 @@ object AudioMixEngine {
             // In the latter case, keep the vocal and pad the music with silence.
             // Do not reject a valid short/full take because of decoder duration rounding.
             require(needed > 0) { "Durasi rekaman tidak valid" }
+            require(voiceGain > 0f) { "Volume vokal mix nol. Rekaman suara saja tetap tersimpan." }
+            val requiredFrames = minOf(voice.frames, (rate / 50).coerceAtLeast(1).toLong())
+            var inputSignalFrames = 0L
+            var audibleVocalFrames = 0L
             destination.parentFile?.mkdirs()
             RandomAccessFile(backing.file, "r").use { musicFile ->
                 RandomAccessFile(voice.file, "r").use { vocalFile ->
@@ -114,14 +143,18 @@ object AudioMixEngine {
                                 (frame.toFloat() / fadeFrames).coerceIn(0f, 1f),
                                 ((voice.frames - 1 - frame).toFloat() / fadeFrames).coerceIn(0f, 1f)
                             )
+                            var inputSignal = false
+                            var audibleVocal = false
                             for (channel in 0..1) {
                                 val musicSample = if (withinMusic) {
                                     val a = music.sample(first, channel)
                                     val b = music.sample(second, channel)
                                     a + (b - a) * fraction
                                 } else 0.0
-                                val voiceSample = if (cleanExternal) vocal.sample(frame, channel).toDouble() / 32768.0
-                                else vocalProcessor[channel].process(vocal.sample(frame, channel).toDouble() / 32768.0)
+                                val voicePcm = vocal.sample(frame, channel)
+                                if (kotlin.math.abs(voicePcm) >= MIC_SIGNAL_FLOOR) inputSignal = true
+                                val voiceSample = if (cleanExternal) voicePcm.toDouble() / 32768.0
+                                else vocalProcessor[channel].process(voicePcm.toDouble() / 32768.0)
                                 // Reserve headroom BEFORE combining tracks. The old nonlinear
                                 // limiter altered the vocal and backing on every loud beat,
                                 // making the mix sound boxy and pumping.
@@ -131,29 +164,71 @@ object AudioMixEngine {
                                 val envelopeRate = if (magnitude > vocalEnvelope[channel]) duckAttack else duckRelease
                                 vocalEnvelope[channel] += (magnitude - vocalEnvelope[channel]) * envelopeRate
                                 val duck = if (vocalPriority) (vocalEnvelope[channel] / 0.12).coerceIn(0.0, 1.0) * 0.38 else 0.0
-                                val combined = (musicBus * (1.0 - duck) + vocalBus) * (if (naturalStudio || cleanExternal) 0.78 else 0.90)
-                                val mixed = ((if (naturalStudio || cleanExternal) combined.coerceIn(-0.98, 0.98) else softLimit(combined)) * fade * 32767.0)
-                                    .toInt().coerceIn(-32768, 32767)
+                                val musicContribution = musicBus * (1.0 - duck)
+                                val headroom = if (naturalStudio || cleanExternal) 0.78 else 0.90
+                                val clean = naturalStudio || cleanExternal
+                                val mixed = quantize((musicContribution + vocalBus) * headroom, fade, clean)
+                                if (!audibleVocal && audibleVocalFrames < requiredFrames) {
+                                    val musicOnly = quantize(musicContribution * headroom, fade, clean)
+                                    audibleVocal = kotlin.math.abs(mixed - musicOnly) >= MIC_SIGNAL_FLOOR
+                                }
                                 if (block.remaining() < 2) {
                                     output.write(block.array(), 0, block.position())
                                     block.clear()
                                 }
                                 block.putShort(mixed.toShort())
                             }
+                            if (inputSignal) inputSignalFrames++
+                            if (audibleVocal) audibleVocalFrames++
                         }
                         if (block.position() > 0) output.write(block.array(), 0, block.position())
                     }
                 }
             }
+            require(inputSignalFrames >= requiredFrames) {
+                "Sinyal input vokal terlalu rendah. Rekaman suara saja tetap tersimpan."
+            }
+            require(audibleVocalFrames >= requiredFrames) {
+                "Kontribusi vokal pada mix terlalu rendah. Rekaman suara saja tetap tersimpan."
+            }
             return destination
-        } catch (e: Exception) {
+        } catch (failure: Exception) {
             destination.delete()
-            throw e
-        } finally {
-            backingTemp.delete()
-            voiceTemp?.delete()
-            remoteBackingTemp?.delete()
+            throw failure
         }
+    }
+
+    private fun recorderWav(uri: Uri): File? {
+        if (uri.scheme != "file") return null
+        return uri.path?.let(::File)?.takeIf { it.name.startsWith("IING-WIRED-") && it.extension == "wav" }
+    }
+
+    // Only the fixed PCM16 mono layout emitted by WiredCaptureRecorder uses this path.
+    internal fun readRecorderWav(source: File, target: File): Pcm = RandomAccessFile(source, "r").use { input ->
+        require(input.length() >= 44L) { "Header rekaman WAV terpotong" }
+        val header = ByteArray(44).also(input::readFully)
+        val fields = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN)
+        val rate = fields.getInt(24)
+        val bytes = fields.getInt(40).toLong() and 0xffffffffL
+        require(String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(header, 8, 8, Charsets.US_ASCII) == "WAVEfmt " &&
+            String(header, 36, 4, Charsets.US_ASCII) == "data" &&
+            fields.getInt(16) == 16 && fields.getShort(20).toInt() == 1 &&
+            fields.getShort(22).toInt() == 1 && fields.getShort(32).toInt() == 2 &&
+            fields.getShort(34).toInt() == 16 && rate in 8000..192000 &&
+            bytes in 2..MAX_PCM_BYTES_PER_TRACK && bytes % 2 == 0L &&
+            input.length() == 44L + bytes) { "Format atau panjang rekaman WAV tidak valid" }
+        FileOutputStream(target).use { output ->
+            val buffer = ByteArray(8192)
+            var remaining = bytes
+            while (remaining > 0) {
+                val chunk = minOf(remaining, buffer.size.toLong()).toInt()
+                input.readFully(buffer, 0, chunk)
+                output.write(buffer, 0, chunk)
+                remaining -= chunk
+            }
+        }
+        Pcm(target, rate, 1, bytes / 2)
     }
 
     /** Temporarily cache user-provided HTTPS audio for aligned post-record mixing. */
