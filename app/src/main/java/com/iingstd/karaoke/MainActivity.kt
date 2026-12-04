@@ -1283,7 +1283,7 @@ class MainActivity : ComponentActivity() {
                                     val source = lastRecording!!
                                     val shareUri = if (source.scheme == "file" && Build.VERSION.SDK_INT < 29) {
                                         FileProvider.getUriForFile(this@MainActivity,
-                                            "com.iingstd.karaoke.fileprovider",
+                                            "$packageName.fileprovider",
                                             File(requireNotNull(source.path)))
                                     } else source
                                     putExtra(Intent.EXTRA_STREAM, shareUri)
@@ -1421,7 +1421,7 @@ class MainActivity : ComponentActivity() {
                             OutlinedButton(onClick = {
                                 try {
                                     val uri = FileProvider.getUriForFile(
-                                        this@MainActivity, "com.iingstd.karaoke.fileprovider", file
+                                        this@MainActivity, "$packageName.fileprovider", file
                                     )
                                     val intent = Intent(Intent.ACTION_SEND).apply {
                                         type = "audio/wav"
@@ -1458,7 +1458,7 @@ class MainActivity : ComponentActivity() {
                         OutlinedButton(onClick = {
                             try {
                                 val uri = FileProvider.getUriForFile(
-                                    this@MainActivity, "com.iingstd.karaoke.fileprovider", file
+                                    this@MainActivity, "$packageName.fileprovider", file
                                 )
                                 val intent = Intent(Intent.ACTION_SEND).apply {
                                     type = "video/mp4"

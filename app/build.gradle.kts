@@ -8,6 +8,7 @@ android {
     compileSdk = 35
     defaultConfig {
         applicationId = "com.iingstd.karaoke"
+        manifestPlaceholders["karaokeLabel"] = "IING STD KARAOKE"
         minSdk = 26
         targetSdk = 35
         // GitHub Actions builds must advance their versionCode for in-place updates.
@@ -35,6 +36,13 @@ android {
         buildTypes {
             getByName("debug") { signingConfig = signingConfigs.getByName("persistent") }
             getByName("release") { signingConfig = signingConfigs.getByName("persistent") }
+        }
+    }
+    if (providers.gradleProperty("karaokeVideoTest").orNull == "true") {
+        buildTypes.getByName("debug") {
+            applicationIdSuffix = ".videotest"
+            versionNameSuffix = "-video-test"
+            manifestPlaceholders["karaokeLabel"] = "IING STD Karaoke Video Test"
         }
     }
     buildFeatures { compose = true }
