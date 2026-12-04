@@ -103,7 +103,9 @@ class MainActivity : ComponentActivity() {
             var monitorEnabled by remember { mutableStateOf(false) }
             var monitorVolume by remember { mutableFloatStateOf(1f) }
             var recordWithWiredMonitor by remember { mutableStateOf(false) }
+            var recordingStatus by remember { mutableStateOf("") }
             var recording by remember { mutableStateOf(false) }
+            var recordingStarting by remember { mutableStateOf(false) }
             var recordingPaused by remember { mutableStateOf(false) }
             var microphoneLevel by remember { mutableFloatStateOf(0f) }
             var inputTooHot by remember { mutableStateOf(false) }
@@ -116,6 +118,7 @@ class MainActivity : ComponentActivity() {
                     val now = android.os.SystemClock.elapsedRealtime()
                     if (recordingPaused || microphoneLevel >= AudioMixEngine.MIC_SIGNAL_FLOOR / 32768f) lastSignalAt = now
                     inputTooQuiet = !recordingPaused && now - lastSignalAt >= 3000
+                    recorder.captureFailure?.let { recordingStatus = "Input berhenti: $it. Tekan Selesai untuk menyimpan audio yang tersedia." }
                     // MediaRecorder.maxAmplitude reports the largest peak since the
                     // previous read. Sustained near-full-scale input indicates a
                     // likely clipped soundcard/ADC signal, not a mixing issue.
@@ -141,7 +144,6 @@ class MainActivity : ComponentActivity() {
                     delay(500)
                 }
             }
-            var recordingStatus by remember { mutableStateOf("") }
             // The AudioRecord worker starts asynchronously. A successful start()
             // only means the thread was launched, not that USB capture succeeded.
             LaunchedEffect(monitorEnabled) {
@@ -198,7 +200,12 @@ class MainActivity : ComponentActivity() {
             var musicGain by remember { mutableFloatStateOf(0.85f) }
             var voiceGain by remember { mutableFloatStateOf(1.15f) }
             var vocalPriority by remember { mutableStateOf(true) }
-            var syncAdjustmentMs by remember { mutableFloatStateOf(0f) }
+            var syncAdjustmentMs by remember {
+                mutableFloatStateOf(recordingPrefs.getFloat("sync_adjustment_ms", 253f).coerceIn(-500f, 500f))
+            }
+            LaunchedEffect(syncAdjustmentMs) {
+                recordingPrefs.edit().putFloat("sync_adjustment_ms", syncAdjustmentMs).apply()
+            }
             var autoMusicDelayMs by remember { mutableLongStateOf(0L) }
             var mixedFile by remember {
                 mutableStateOf(
@@ -289,7 +296,7 @@ class MainActivity : ComponentActivity() {
             var studioMusicVolume by remember { mutableFloatStateOf(0.85f) }
 
             var sessionExternalAudio by remember { mutableStateOf(false) }
-            fun beginRecording() {
+            suspend fun startTake() {
                 val studioMonitorRequested = studioLiveRequested && monitorEnabled && wiredMonitor.isActive()
                 if (!wiredMonitor.stop()) {
                     recordingStatus = "Monitor mikrofon masih berhenti. Tunggu sebentar lalu coba rekam lagi."
@@ -367,11 +374,15 @@ class MainActivity : ComponentActivity() {
                     // External soundcards often have zero-latency direct monitoring.
                     // Smart mode avoids a second, delayed monitoring signal by default.
                     // Explicit opt-in: software monitoring can be delayed on some USB soundcards.
+                    recorder.preferPcm = recorder.microphoneSource == "usb" ||
+                        (recorder.microphoneSource == "auto" && liveUsbInputAvailable)
                     recorder.wiredMonitoringEnabled = if (studioLiveRequested) studioMonitorRequested else recordWithWiredMonitor && !hasExternalInput
                     recorder.studioDsp = if (studioLiveRequested) studioDsp.also { it.outputGain = studioVocalGain; it.reset() } else null
                     recorder.wiredMonitorVolume = if (studioLiveRequested) studioMonitorGain else monitorVolume
-                    val captureStartNs = android.os.SystemClock.elapsedRealtimeNanos()
+                    player.pause()
+                    val startRequestNs = android.os.SystemClock.elapsedRealtimeNanos()
                     recorder.start()
+                    val captureStartNs = recorder.awaitFirstPcm() ?: startRequestNs
                     inputTooHot = false
                     val playbackRequestNs = android.os.SystemClock.elapsedRealtimeNanos()
                     player.play()
@@ -392,11 +403,28 @@ class MainActivity : ComponentActivity() {
                     recordingStartedAt = android.os.SystemClock.elapsedRealtime()
                     recordingSeconds = 0
                     recordingStatus = if (sessionMixCompatible && sessionSongUri?.let { Uri.parse(it).scheme in listOf("content", "file", "https") } == true) "Merekam vokal. Musik akan digabung otomatis setelah selesai." else "Merekam vokal saja. Putar MP3/MP4 lokal pada kecepatan normal agar musik bisa digabung otomatis."
-                    if (recorder.routeNotice.isNotBlank()) recordingStatus += "\n" + recorder.routeNotice
+                    val route = recorder.pcmInputNotice.ifBlank { recorder.routeNotice }
+                    if (route.isNotBlank()) recordingStatus += "\n" + route
                 } catch (e: Exception) {
+                    if (recorder.isRecording) runCatching { recorder.stop() }.getOrNull()?.let { partial ->
+                        lastRecording = partial
+                        recordingPrefs.edit().putString("last_uri", partial.toString())
+                            .putBoolean("last_mix_compatible", false).apply()
+                    }
                     player.pause()
                     player.volume = volume
                     recordingStatus = "Gagal merekam: " + (e.message ?: "kesalahan audio")
+                }
+            }
+            fun beginRecording() {
+                if (recordingStarting || recording || videoExporting) return
+                recordingStarting = true
+                mixScope.launch {
+                    try {
+                        startTake()
+                    } finally {
+                        recordingStarting = false
+                    }
                 }
             }
             val micPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -1134,7 +1162,13 @@ class MainActivity : ComponentActivity() {
                                 val saved = recorder.stop()
                                 recording = false
                                 recordingPaused = false
+                                player.pause()
+                                player.volume = volume
                                 if (saved != null) {
+                                    if (recorder.lastPcmSignal == false) {
+                                        sessionMixCompatible = false
+                                        sessionMixWarning = "PCM mic terlalu rendah. Ekspor dibatalkan. File mentah tersedia untuk diperiksa."
+                                    }
                                     // Stop music together with the vocal take.
                                     // Small player clock drift or the backing reaching its end
                                     // must not prevent a short/full recording from auto-mixing.
@@ -1144,8 +1178,6 @@ class MainActivity : ComponentActivity() {
                                         sessionMixCompatible = false
                                         sessionMixWarning = "Sumber musik atau kecepatan berubah saat merekam"
                                     }
-                                    player.pause()
-                                    player.volume = volume
                                     lastRecording = saved
                                     recordingPrefs.edit()
                                         .putString("last_uri", saved.toString())
@@ -1157,6 +1189,7 @@ class MainActivity : ComponentActivity() {
                                         .apply()
                                 }
                                 recordingStatus = when {
+                                    saved != null && recorder.lastPcmSignal == false -> sessionMixWarning
                                     saved != null && recorder.stopNotice.isNotBlank() ->
                                         "Audio mic parsial tersimpan: ${recorder.stopNotice}"
                                     saved != null -> "Audio mic tersimpan. Menyiapkan hasil karaoke…"
@@ -1236,8 +1269,8 @@ class MainActivity : ComponentActivity() {
                                             mixing = false
                                         }
                                     }
-                                } else if (saved != null) {
-                                    recordingStatus = "Vokal tersimpan. Musik hanya bisa digabung dari MP3/MP4 lokal atau HTTPS langsung yang diputar normal tanpa jeda."
+                                } else if (saved != null && recordingStatus.isBlank()) {
+                                    recordingStatus = "File mic tersedia. Hasil mix belum dibuat."
                                 }
                             } catch (e: Exception) {
                                 recording = false
@@ -1249,7 +1282,7 @@ class MainActivity : ComponentActivity() {
                         } else if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                             beginRecording()
                         } else micPermission.launch(Manifest.permission.RECORD_AUDIO)
-                    }, enabled = recording || !videoExporting, modifier = Modifier.fillMaxWidth()) {
+                    }, enabled = recording || (!videoExporting && !recordingStarting), modifier = Modifier.fillMaxWidth()) {
                         Text(if (recording) "⏹ Selesai & simpan rekaman" else "🎙 Mulai rekaman baru (musik + vokal)")
                     }
                     Text(recordingStatus, color = Pink, fontSize = 13.sp)

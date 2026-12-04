@@ -23,6 +23,23 @@ class VoiceRecorder(private val context: Context) {
     private var recorder: MediaRecorder? = null
     private val wiredRecorder = WiredCaptureRecorder(context)
     private var wiredSession = false
+    var preferPcm = false
+    val pcmInputNotice get() = if (wiredSession) wiredRecorder.inputNotice else ""
+    val captureFailure get() = if (wiredSession) wiredRecorder.captureFailure else null
+    var lastPcmSignal: Boolean? = null
+        private set
+
+    suspend fun awaitFirstPcm(): Long? {
+        if (!wiredSession) return null
+        return kotlinx.coroutines.withTimeoutOrNull(1500L) {
+            while (wiredRecorder.firstPcmNanos == 0L) {
+                wiredRecorder.captureFailure?.let { error(it) }
+                kotlinx.coroutines.delay(10)
+            }
+            wiredRecorder.firstPcmNanos
+        } ?: error("Input belum mengirim buffer PCM pertama")
+    }
+
     var wiredMonitoringEnabled = false
     var studioDsp: StudioLiveDsp?
         get() = wiredRecorder.studioDsp
@@ -73,8 +90,9 @@ class VoiceRecorder(private val context: Context) {
     fun start(preferExternalMic: Boolean = false): Uri {
         routeNotice = ""
         stopNotice = ""
+        lastPcmSignal = null
         check(!isRecording) { "Recording already in progress" }
-        if (wiredMonitoringEnabled || studioDsp != null) {
+        if (wiredMonitoringEnabled || studioDsp != null || preferPcm) {
             val uri = wiredRecorder.start(wiredMonitorVolume, microphoneSource, monitoring = wiredMonitoringEnabled)
             wiredSession = true
             paused = false
@@ -219,6 +237,7 @@ class VoiceRecorder(private val context: Context) {
     fun stop(): Uri? {
         if (wiredSession) {
             val result = try { wiredRecorder.stop() } finally { wiredSession = false; paused = false }
+            lastPcmSignal = wiredRecorder.capturedSignalFrames >= 960L
             stopNotice = wiredRecorder.stopNotice
             return result
         }

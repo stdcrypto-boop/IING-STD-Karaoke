@@ -40,9 +40,9 @@ android {
     }
     if (providers.gradleProperty("karaokeVideoTest").orNull == "true") {
         buildTypes.getByName("debug") {
-            applicationIdSuffix = ".videotest"
-            versionNameSuffix = "-video-test"
-            manifestPlaceholders["karaokeLabel"] = "IING STD Karaoke Video Test"
+            applicationIdSuffix = ".videocapture"
+            versionNameSuffix = "-video-capture-test"
+            manifestPlaceholders["karaokeLabel"] = "IING STD Karaoke OTG Test"
         }
     }
     buildFeatures { compose = true }
