@@ -121,3 +121,11 @@ The physical report confirms the vocal is inaudible even in the raw-take playbac
 Restored USB PCM selection independent of monitoring, conditional UNPROCESSED/MIC selection, 48 kHz mono PCM16, and first-read route verification. Playback is paused until the first successfully written PCM buffer, with a bounded wait. The app reports the active route, read failures and Android-reported capture silencing. Level and signal validation are based on the same PCM written to the mic WAV. A weak PCM take stays available for inspection and is not automatically mixed/exported. The existing Studio EQ, monitor gain, mix DSP and MP4 exporter remain in place. Manual sync defaults to the physically tested 253 ms and persists when changed.
 
 The diagnostic APK uses an isolated app ID, com.iingstd.karaoke.videocapture. It leaves the stable app, the earlier Video Test and their data separate. The original raw take is still required to assess recovery. One physical check should record speech briefly and compare raw playback and MP4 with LIVE OTG.
+
+### 2026-12-14 · LIVE USB capture candidate
+
+Capture-only USB sessions use the MIC source already used by the physical-test
+baseline. USB route verification tolerates a bounded startup transition and
+does not save frames from another input. The test APK uses a separate application
+ID to preserve existing installations and recordings. Physical Bonkyo capture
+still needs verification.

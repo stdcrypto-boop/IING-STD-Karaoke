@@ -7,14 +7,14 @@ android {
     namespace = "com.iingstd.karaoke"
     compileSdk = 35
     defaultConfig {
-        applicationId = "com.iingstd.karaoke"
-        manifestPlaceholders["karaokeLabel"] = "IING STD KARAOKE"
+        applicationId = "com.iingstd.karaoke.vocalrecovery"
+        manifestPlaceholders["karaokeLabel"] = "IING STD Karaoke · Uji Vokal"
         minSdk = 26
         targetSdk = 35
         // GitHub Actions builds must advance their versionCode for in-place updates.
         // Signing certificate must ALSO stay identical across builds.
         versionCode = 1000 + (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1)
-        versionName = "1.0.0-rc2"
+        versionName = "1.0.0-vocal-recovery"
     }
     // Use one persistent signing identity supplied by GitHub Actions secrets.
     // Without these values the debug build uses Android's ephemeral debug key
@@ -40,9 +40,9 @@ android {
     }
     if (providers.gradleProperty("karaokeVideoTest").orNull == "true") {
         buildTypes.getByName("debug") {
-            applicationIdSuffix = ".videocapture"
-            versionNameSuffix = "-video-capture-test"
-            manifestPlaceholders["karaokeLabel"] = "IING STD Karaoke OTG Test"
+            
+            
+            manifestPlaceholders["karaokeLabel"] = "IING STD Karaoke · Uji Vokal"
         }
     }
     buildFeatures { compose = true }

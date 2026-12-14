@@ -73,7 +73,11 @@ class WiredCaptureRecorder(private val context: Context) {
         var input: AudioRecord? = null
         var output: AudioTrack? = null
         try {
-            val raw = manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
+            // LIVE USB capture without software monitoring uses the MIC source
+            // from the physical-test baseline. The advertised raw source is a
+            // device-wide capability and can select a different vendor path.
+            val raw = (monitoring || microphoneSource != "usb") &&
+                manager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
             val source = if (raw) MediaRecorder.AudioSource.UNPROCESSED else MediaRecorder.AudioSource.MIC
             input = AudioRecord(source, rate, AudioFormat.CHANNEL_IN_MONO,
                 AudioFormat.ENCODING_PCM_16BIT, maxOf(inputMin * 2, 8192))
@@ -126,18 +130,26 @@ class WiredCaptureRecorder(private val context: Context) {
                             "Mikrofon tidak mulai merekam"
                         }
                         // Restore the tested path: USB drivers may report routing only after PCM arrives.
-                        val captureStarted = android.os.SystemClock.elapsedRealtimeNanos()
+                        var captureStarted = android.os.SystemClock.elapsedRealtimeNanos()
                         val samples = ShortArray(480)
                         var firstRead = capture.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+                        var routed = capture.routedDevice
+                        // A USB route can settle after the first read. Don't write
+                        // any frames captured before the selected input is confirmed.
+                        var remaining = 24
+                        while (firstRead > 0 && preferred != null && routed?.id != preferred.id &&
+                            running.get() && remaining-- > 0) {
+                            captureStarted = android.os.SystemClock.elapsedRealtimeNanos()
+                            firstRead = capture.read(samples, 0, samples.size, AudioRecord.READ_BLOCKING)
+                            routed = capture.routedDevice
+                        }
                         check(firstRead > 0) { "Input tidak mengirim PCM (kode $firstRead)" }
-                        val routed = capture.routedDevice
                         check(Build.VERSION.SDK_INT < 29 || capture.activeRecordingConfiguration?.isClientSilenced != true) {
                             "Android membisukan input rekaman"
                         }
                         inputNotice = "Input aktif: ${routed?.productName ?: "Android"}. PCM 48 kHz mono, " +
                             if (raw) "UNPROCESSED." else "MIC."
                         if (preferred != null) {
-                            val routed = capture.routedDevice
                             check(routed?.id == preferred.id) {
                                 "Input mikrofon berubah: dipilih ${preferred.productName}, aktif ${routed?.productName ?: "tidak diketahui"}"
                             }
